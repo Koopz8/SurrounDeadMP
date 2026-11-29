@@ -1,0 +1,245 @@
+<#
+SurrounDeadMP dev loop: deploy, run automated two-player tests, read results.
+One command instead of copy + double-click + open the log + grep.
+
+  powershell -ExecutionPolicy Bypass -File tools\sdmp.ps1 <command> [args]
+
+  deploy                 copy the repo's main.lua into the game and check the hash
+  test <name> [-Stay]    deploy, run one automated test, print PASS/FAIL, exit code
+                         (0 = all pass, 1 = a FAIL, 2 = no result / timeout / crash)
+  suite [names...]       run every automated test back to back, write a report
+  watch                  poll research\stage\run_next.txt and run what's written
+                         there (replaces testrunner.bat; lets file-only access
+                         drive tests). Result goes to research\stage\last_result.txt
+  logs [pattern]         grep both instance logs from the last run (default RESULT)
+  kill                   close every running game instance
+
+Each run's logs are kept in research\stage\runs\<time>-<test>\ (gitignored).
+Tests: downed door persist well loot build pick vehicle skills zombie combat
+(combat and loot have hand-only halves; steam needs Steam and runs host only).
+#>
+param(
+    [Parameter(Position = 0)][string]$Command = "help",
+    [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest,
+    [switch]$Stay,
+    [int]$TimeoutSec = 600,
+    [string]$GameDir = "C:\Program Files (x86)\Steam\steamapps\common\SurrounDead\SurrounDead\Binaries\Win64"
+)
+
+$ErrorActionPreference = "Stop"
+$Root     = Split-Path -Parent $PSScriptRoot
+$SrcLua   = Join-Path $Root "mods\SDMPDiag\Scripts\main.lua"
+$Exe      = Join-Path $GameDir "SurrounDead-Win64-Shipping.exe"
+$ModDir   = Join-Path $GameDir "ue4ss\Mods\SDMPDiag"
+$DstLua   = Join-Path $ModDir "Scripts\main.lua"
+$Stage    = Join-Path $Root "research\stage"
+$RunsDir  = Join-Path $Stage "runs"
+$Crashes  = Join-Path $env:LOCALAPPDATA "SurrounDead\Saved\Crashes"
+$ProcName = "SurrounDead-Win64-Shipping"
+
+# Tests the suite runs by default. Order: quick + independent first; downed
+# last because dying empties the test joiner's inventory.
+$SuiteTests = @("door", "well", "build", "persist", "pick", "vehicle", "skills", "zombie", "loot", "downed")
+
+function Say($msg, $color = "Gray") { Write-Host $msg -ForegroundColor $color }
+
+function Get-Hash($path) { (Get-FileHash -Algorithm MD5 -LiteralPath $path).Hash.ToLower() }
+
+function Invoke-Deploy {
+    if (-not (Test-Path $Exe)) { throw "Game not found at $Exe (pass -GameDir)" }
+    New-Item -ItemType Directory -Force -Path (Split-Path $DstLua) | Out-Null
+    Copy-Item -LiteralPath $SrcLua -Destination $DstLua -Force
+    $a = Get-Hash $SrcLua; $b = Get-Hash $DstLua
+    if ($a -ne $b) { throw "Deploy hash mismatch: repo $a, game $b" }
+    $ver = (Select-String -LiteralPath $SrcLua -Pattern 'local SDMP_VERSION = "([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+    Say "deployed main.lua $ver (md5 $a)" Green
+}
+
+function Stop-Game {
+    $p = Get-Process -Name $ProcName -ErrorAction SilentlyContinue
+    if ($p) { $p | Stop-Process -Force; Start-Sleep -Seconds 2; Say "closed $($p.Count) game instance(s)" }
+}
+
+function Reset-Handoff {
+    foreach ($f in "sdmp_ready.txt", "sdmp_done.txt", "sdmp_phase.txt") {
+        Set-Content -LiteralPath (Join-Path $ModDir $f) -Value "0" -Encoding Ascii
+    }
+}
+
+function Get-CrashDirs {
+    if (Test-Path $Crashes) { Get-ChildItem -LiteralPath $Crashes -Directory | Select-Object -ExpandProperty FullName }
+    else { @() }
+}
+
+# Classify one RESULT line. Most say "-> PASS" / "-> FAIL"; DT RESULT is a list
+# of key=true/false; anything else is informational.
+function Get-Verdict([string]$line) {
+    if ($line -match "FAIL") { return "FAIL" }
+    if ($line -match "PASS") { return "PASS" }
+    if ($line -match "no-forward|nothing fired") { return "FAIL" }
+    if ($line -match "forward-ok") { return "PASS" }
+    if ($line -match "DT RESULT") { if ($line -match "=false") { return "FAIL" } else { return "PASS" } }
+    return "INFO"
+}
+
+function Read-Results($dir) {
+    $out = @()
+    foreach ($role in "host", "client") {
+        $log = Join-Path $dir "sdmp_$role.log"
+        if (-not (Test-Path $log)) { continue }
+        foreach ($m in Select-String -LiteralPath $log -Pattern "RESULT") {
+            $out += [pscustomobject]@{ Role = $role; Verdict = (Get-Verdict $m.Line); Line = $m.Line.Trim() }
+        }
+    }
+    return $out
+}
+
+function Invoke-Test([string]$name, [bool]$stay) {
+    Invoke-Deploy
+    Stop-Game
+    Reset-Handoff
+    $before = @(Get-CrashDirs)
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $runDir = Join-Path $RunsDir "$stamp-$name"
+    New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+
+    $common = @("-windowed", "-ResX=960", "-ResY=540", "-sdmpauto", "-sdmptest=$name")
+    if (-not $stay) { $common += "-sdmpquit" }
+    $start = Get-Date
+    Say "[$name] starting host" Cyan
+    if ($name -eq "steam") {
+        # Steam has to launch it, or the Steam API isn't initialised for the game.
+        Start-Process "C:\Program Files (x86)\Steam\steam.exe" -ArgumentList (@("-applaunch", "1645820", "-WinX=0", "-WinY=40", "-sdmprole=host") + $common)
+    } else {
+        # -WindowStyle Normal matters: a minimized host never leaves the loading screen.
+        Start-Process $Exe -WindowStyle Normal -ArgumentList (@("-WinX=0", "-WinY=40", "-sdmprole=host") + $common) | Out-Null
+        Start-Sleep -Seconds 20
+        Say "[$name] starting client" Cyan
+        Start-Process $Exe -WindowStyle Normal -ArgumentList (@("-WinX=980", "-WinY=40", "-sdmprole=client") + $common) | Out-Null
+    }
+
+    if ($stay) {
+        Say "[$name] running with -Stay: windows stay open. Run 'sdmp.ps1 logs' for results, 'sdmp.ps1 kill' to close." Yellow
+        return 0
+    }
+
+    # Wait for both instances to quit on their own (auto mode quits when done).
+    $timedOut = $false
+    Start-Sleep -Seconds 10
+    while (Get-Process -Name $ProcName -ErrorAction SilentlyContinue) {
+        if (((Get-Date) - $start).TotalSeconds -gt $TimeoutSec) { $timedOut = $true; break }
+        Start-Sleep -Seconds 3
+    }
+    if ($timedOut) { Say "[$name] timed out after $TimeoutSec s, closing" Yellow; Stop-Game }
+    $secs = [int]((Get-Date) - $start).TotalSeconds
+
+    foreach ($f in "sdmp_host.log", "sdmp_client.log") {
+        $p = Join-Path $ModDir $f
+        if (Test-Path $p) { Copy-Item -LiteralPath $p -Destination $runDir }
+    }
+    $newCrashes = @(Get-CrashDirs | Where-Object { $before -notcontains $_ })
+    foreach ($c in $newCrashes) {
+        $ctx = Join-Path $c "CrashContext.runtime-xml"
+        $who = "?"; $err = ""
+        if (Test-Path $ctx) {
+            $x = Get-Content -LiteralPath $ctx -Raw
+            if ($x -match "sdmprole=host") { $who = "host" } elseif ($x -match "sdmprole=client") { $who = "client" }
+            $err = [regex]::Match($x, "<ErrorMessage>(.*?)</ErrorMessage>", "Singleline").Groups[1].Value
+            Copy-Item -LiteralPath $ctx -Destination (Join-Path $runDir "crash-$who.xml")
+        }
+        Say "[$name] CRASH ($who): $err" Red
+    }
+
+    $results = @(Read-Results $runDir)
+    foreach ($r in $results) {
+        $c = @{ PASS = "Green"; FAIL = "Red"; INFO = "Gray" }[$r.Verdict]
+        Say ("  {0,-4} {1,-6} {2}" -f $r.Verdict, $r.Role, $r.Line) $c
+    }
+    $code = 0
+    if ($results | Where-Object Verdict -eq "FAIL") { $code = 1 }
+    elseif ($results.Count -eq 0 -or $newCrashes.Count -gt 0 -or $timedOut) { $code = 2 }
+    $status = @{ 0 = "PASS"; 1 = "FAIL"; 2 = "NO RESULT" }[$code]
+    if ($code -eq 2 -and $results.Count -gt 0 -and -not ($results | Where-Object Verdict -eq "FAIL")) { $status = "PASS?" }
+    $summary = "[$name] $status in ${secs}s" + $(if ($newCrashes.Count) { ", $($newCrashes.Count) crash(es)" } else { "" }) +
+               $(if ($timedOut) { ", timed out" } else { "" }) + " - logs in $runDir"
+    Say $summary $(if ($code -eq 0) { "Green" } elseif ($code -eq 1) { "Red" } else { "Yellow" })
+    ($summary, ($results | ForEach-Object { "$($_.Verdict) $($_.Role) $($_.Line)" })) |
+        Out-File -LiteralPath (Join-Path $runDir "summary.txt") -Encoding utf8
+    $script:LastSummary = $summary
+    $script:LastResults = $results
+    return $code
+}
+
+function Invoke-Suite([string[]]$names) {
+    if (-not $names -or $names.Count -eq 0) { $names = $SuiteTests }
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $report = Join-Path $RunsDir "suite-$stamp.md"
+    New-Item -ItemType Directory -Force -Path $RunsDir | Out-Null
+    $lines = @("# Suite $stamp", "", "| Test | Result |", "|---|---|")
+    $detail = @()
+    $worst = 0
+    foreach ($n in $names) {
+        $code = Invoke-Test $n $false
+        $lines += "| $n | $($script:LastSummary -replace '^\[\w+\] ', '' -replace ' - logs in .*$', '') |"
+        $detail += "", "## $n", ""
+        $detail += $script:LastResults | ForEach-Object { "- $($_.Verdict) ($($_.Role)) ``$($_.Line)``" }
+        if ($code -gt $worst) { $worst = $code }
+    }
+    ($lines + $detail) | Out-File -LiteralPath $report -Encoding utf8
+    Say "suite report: $report" Cyan
+    Get-Content -LiteralPath $report | Select-Object -First ($names.Count + 4) | ForEach-Object { Say $_ }
+    return $worst
+}
+
+function Invoke-Watch {
+    $next = Join-Path $Stage "run_next.txt"
+    $last = Join-Path $Stage "last_result.txt"
+    New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+    Say "watching $next (Ctrl+C to stop). Write e.g. 'door', 'loot stay', 'suite', 'deploy', 'kill'." Cyan
+    while ($true) {
+        if (Test-Path $next) {
+            $cmd = (Get-Content -LiteralPath $next -Raw).Trim()
+            Remove-Item -LiteralPath $next -Force
+            if ($cmd) {
+                $parts = $cmd -split "\s+"
+                Say "run_next: $cmd" Cyan
+                try {
+                    switch ($parts[0]) {
+                        "deploy" { Invoke-Deploy; "deployed" | Out-File $last -Encoding utf8 }
+                        "kill"   { Stop-Game; "killed" | Out-File $last -Encoding utf8 }
+                        "suite"  { Invoke-Suite ($parts | Select-Object -Skip 1) | Out-Null
+                                   Get-ChildItem $RunsDir -Filter "suite-*.md" | Sort-Object Name | Select-Object -Last 1 |
+                                       Get-Content | Out-File $last -Encoding utf8 }
+                        default  { Invoke-Test $parts[0] ($parts -contains "stay") | Out-Null
+                                   if ($parts -contains "stay") { "started $cmd (stay)" | Out-File $last -Encoding utf8 }
+                                   else { ($script:LastSummary, ($script:LastResults | ForEach-Object { "$($_.Verdict) $($_.Role) $($_.Line)" })) |
+                                          Out-File $last -Encoding utf8 } }
+                    }
+                } catch { "ERROR $_" | Out-File $last -Encoding utf8; Say "ERROR $_" Red }
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
+switch ($Command.ToLower()) {
+    "deploy" { Invoke-Deploy; exit 0 }
+    "kill"   { Stop-Game; exit 0 }
+    "test"   {
+        if (-not $Rest -or -not $Rest[0]) { throw "usage: sdmp.ps1 test <name> [-Stay]" }
+        $stayArg = $Stay -or ($Rest -contains "stay")
+        exit (Invoke-Test $Rest[0] $stayArg)
+    }
+    "suite"  { exit (Invoke-Suite $Rest) }
+    "watch"  { Invoke-Watch }
+    "logs"   {
+        $pat = if ($Rest -and $Rest[0]) { $Rest[0] } else { "RESULT" }
+        foreach ($role in "host", "client") {
+            $p = Join-Path $ModDir "sdmp_$role.log"
+            if (Test-Path $p) { Select-String -LiteralPath $p -Pattern $pat | ForEach-Object { "$role  $($_.Line)" } }
+        }
+        exit 0
+    }
+    default  { Get-Content -LiteralPath $PSCommandPath -TotalCount 22 | Select-Object -Skip 1 | Write-Host }
+}

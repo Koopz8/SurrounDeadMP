@@ -1,0 +1,20 @@
+name: lua-check
+# Catches Lua syntax errors on every push, before anyone launches the game.
+on:
+  push:
+  pull_request:
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.4 (UE4SS uses 5.4)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.4
+      - name: Compile every mod script
+        run: |
+          status=0
+          for f in mods/*/Scripts/*.lua; do
+            echo "checking $f"
+            luac5.4 -p "$f" || status=1
+          done
+          exit $status
