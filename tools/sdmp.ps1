@@ -65,6 +65,23 @@ function Reset-Handoff {
     foreach ($f in "sdmp_ready.txt", "sdmp_done.txt", "sdmp_phase.txt") {
         Set-Content -LiteralPath (Join-Path $ModDir $f) -Value "0" -Encoding Ascii
     }
+    # Old logs would otherwise be read back as this run's results if the mod
+    # never loads (e.g. UE4SS fails to start after a game update).
+    foreach ($f in "sdmp_host.log", "sdmp_client.log") {
+        $p = Join-Path $ModDir $f
+        if (Test-Path $p) { Remove-Item -LiteralPath $p -Force }
+    }
+}
+
+# UE4SS writes one shared log; a fatal init error there means no mod loaded.
+function Get-Ue4ssFatal {
+    $log = Join-Path $GameDir "ue4ss\UE4SS.log"
+    if (-not (Test-Path $log)) { return $null }
+    $fatal = Select-String -LiteralPath $log -Pattern "Fatal error!" | Select-Object -Last 1
+    if (-not $fatal) { return $null }
+    $wait = Select-String -LiteralPath $log -Pattern "Still waiting for required object '([^']+)'" | Select-Object -Last 1
+    $obj = if ($wait) { " (never found '$($wait.Matches[0].Groups[1].Value)')" } else { "" }
+    return "$($fatal.Line.Trim())$obj - likely a game update UE4SS doesn't support yet"
 }
 
 function Get-CrashDirs {
@@ -152,6 +169,13 @@ function Invoke-Test([string]$name, [bool]$stay) {
     }
 
     $results = @(Read-Results $runDir)
+    if (-not (Get-ChildItem -LiteralPath $runDir -Filter "sdmp_*.log")) {
+        $fatal = Get-Ue4ssFatal
+        if ($fatal) { Say "[$name] mod never loaded - UE4SS failed to start: $fatal" Red }
+        else { Say "[$name] mod wrote no logs (did UE4SS load SDMPDiag?)" Red }
+        $ue = Join-Path $GameDir "ue4ss\UE4SS.log"
+        if (Test-Path $ue) { Copy-Item -LiteralPath $ue -Destination $runDir }
+    }
     foreach ($r in $results) {
         $c = @{ PASS = "Green"; FAIL = "Red"; INFO = "Gray" }[$r.Verdict]
         Say ("  {0,-4} {1,-6} {2}" -f $r.Verdict, $r.Role, $r.Line) $c
