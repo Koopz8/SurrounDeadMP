@@ -1,9 +1,10 @@
 # SurrounDead Multiplayer — handoff
 
-Last updated 2026-09-28.
+Last updated 2026-10-23.
 
 Co-op for SurrounDead (Steam 1645820). Two players share a world, move, loot,
-and have a working HUD. Not shippable yet — see **Open problems**.
+and have a working HUD. A one-click automated two-player test now runs end to
+end. Not shippable yet — see **Open problems**.
 
 ---
 
@@ -24,191 +25,678 @@ no patching and no AES key.
 
 | Path | What |
 |---|---|
-| `~/dev/SurrounDeadMP` | The repo |
-| `mods/SDMPDiag/` | The UE4SS Lua mod. Mirrors the game's `ue4ss/Mods/` |
-| `tools/` | `host.bat`, `second-instance.bat`, `RUNSHEET.md` |
+| `~/dev/SurrounDeadMP` | The repo (github.com/Koopz8/SurrounDeadMP) |
+| `mods/SDMPDiag/Scripts/main.lua` | The UE4SS Lua mod. Copy into the game's `ue4ss/Mods/SDMPDiag/Scripts/` |
+| `tools/test.bat` | **One-click automated two-player test** (see below) |
+| `tools/host.bat`, `second-instance.bat` | Manual launchers (old run sheet) |
 | `docs/findings.md` | Full investigation log |
-| `research/` | Pak extracts, replication scans, exe strings. Gitignored |
-| `<game>/Binaries/Win64/ue4ss/` | UE4SS experimental build 1140 (DEV), installed |
-| `<game>/Binaries/Win64/ue4ss/UE4SS.log` | **All output goes here.** Both instances share it |
+| `research/` | Pak extracts (Blueprints, Config), replication scans, exe strings. Gitignored |
+| `<game>/Binaries/Win64/ue4ss/UE4SS.log` | **All output goes here.** Both instances write to the same file, interleaved |
+| `%LOCALAPPDATA%\SurrounDead\Saved\Crashes\` | Engine crash reports — `CrashContext.runtime-xml` has the error and the command line (tells you host vs client) |
 
 Game folder: `C:\Program Files (x86)\Steam\steamapps\common\SurrounDead`
 
+UE4SS settings changed for testing: `ConsoleEnabled = 0`, `GuiConsoleVisible = 0`
+(the two debug windows covered the game). Log is still written.
+
 ---
 
-## What was actually wrong
+## Running a test — `tools\test.bat`
 
-"Multiplayer doesn't work" turned out to be four unrelated gaps, none of them
-replication work. The game replicates fine — 4,266 of 22,583 world actors
-already replicate, including every loot container, all 850 zombie spawners,
-vehicles and buildables.
+Double-click. It launches a host (left) and a client (right) with
+`-sdmprole=host|client -sdmpauto -sdmpquit`, and the mod's **auto mode** does
+the whole run sheet with no input, then both quit. Results are in
+`UE4SS.log` — grep `AUTO`, `ST`, `HT`, `MON`, `PHASE RESULT`.
+`test.bat stay` keeps the windows open afterwards.
+
+What auto mode does:
+
+- **Host:** waits for the PlayerController → `setIpDriver` → `OpenLevel(...listen)`
+  → gets past "press any key" by calling the **`MainMenu_C` level script's
+  `Event_KeyDown`** → presses Continue via
+  `MenuWidget_C:BndEvt__MenuWidget_ContinueGame_..._OnButtonClickedEvent` →
+  `god` → writes `sdmp_ready.txt`. Then spawns joiners with
+  `ServerRestartPlayer` only (after they've had 8s to load), teleports them next
+  to the host, makes them undamageable for tests, and handles phase requests.
+- **Client:** waits for `sdmp_ready.txt` → ipdriver → hops to `/Engine/Maps/Entry`
+  → **disables nav-data auto-creation** (the join-crash fix) → `open 127.0.0.1:7777`
+  → waits for its own `BP_PlayerCharacter_C` as AutonomousProxy (not the Entry
+  map's DefaultPawn) → input/UI fixes → scripted walk + sprint with `snaptrace`,
+  once per test phase.
+- Processes hand off through files next to `main.lua`: `sdmp_ready.txt`,
+  `sdmp_done.txt`, `sdmp_phase.txt` (`set:<rep>:<trust>` → `ok:...`),
+  `sdmp_htrace.txt`.
+
+**Remote control (computer use) is a poor way to drive this.** The game ignores
+typed text (only individual key presses register in the console), grabs the
+mouse, and Explorer double-clicks are unreliable. Have Mason double-click
+`test.bat` and read the log instead.
+
+Ctrl+R hot-reloads mods in **both** instances — avoid it; it crashed one.
+
+---
+
+## What was actually wrong (fixed)
 
 | Problem | Fix |
 |---|---|
-| Net driver is SteamSockets — can't do loopback, both instances share one SteamID | patch `GEngine.NetDriverDefinitions` to `IpNetDriver` |
-| `GameMode.DefaultPawnClass` was **never set**, so a joiner had nothing to be given | set it, then call `ServerRestartPlayer` |
-| Client stuck in menu input mode | `SetInputMode_GameOnly(pc, false)` — note the 2-arg form |
-| `IMC_General` (Enhanced Input) never added on clients | `AddMappingContext` on the local player subsystem |
-| Client had no UI at all | `Client_AddUI` on the character |
+| Net driver is SteamSockets — no loopback | patch `GEngine.NetDriverDefinitions` to `IpNetDriver` |
+| `GameMode.DefaultPawnClass` never set | set it, then `ServerRestartPlayer` |
+| Client stuck in menu input mode | `SetInputMode_GameOnly(pc, false)` |
+| `IMC_General` never added on clients | `AddMappingContext` on the local player subsystem |
+| Client had no UI | `Client_AddUI` on the character |
+| **Client crashes on join** — `RecastNavMesh-Default was found in memory and is an export but does not have all load flags` (AsyncLoading.cpp:3258), ~2/3 of joins | The client's nav system **spawns its own** `RecastNavMesh-Default` into PersistentLevel while the map is still loading, so the loader finds a same-named object it didn't load. Found with `NotifyOnNewObject("/Script/NavigationSystem.RecastNavMesh")`. Fix: set `bAutoCreateNavigationData = false` on `Default__NavigationSystemV1` (and the live instance) **before connecting**. Clients never path-find here. **Currently only applied in auto mode — must move into the real join path.** |
 
-The last three are all the same shape: the game's normal start flow does this
-work, and a player who arrives by *connecting* rather than by starting a game
-skips that flow entirely. Expect more bugs of this shape.
-
-`BP_SurroundeadGameMode` has no login hooks whatsoever — its only event is
-`ReceiveBeginPlay`. It never spawns anyone.
-
-The community enabler ships `tphost` / `mprespawn` / `mpfix` to paper over the
-spawning problem. None of it is necessary once `DefaultPawnClass` exists.
+Dead ends on the join crash (don't retry): Entry-map hop + GC alone, map name on
+the command line (game ignores it), turning off navmesh replication (it never
+replicated: `bReplicates=false`, `bNetLoadOnClient=false`), `net.AllowAsyncLoading 0`.
 
 ## SteamCore is already in the binary
 
-`SteamCore_5.3` is linked into the shipping exe — 129 symbols, including
-`CreateLobby`, `JoinLobby`, `RequestLobbyList` with the full filter set,
-`InviteUserToLobby`, `GameLobbyJoinRequested`, and the delegates. These are
-reflected UFunctions, so **UE4SS Lua can call them directly**. That's the whole
-session layer, already present. Not yet used.
-
----
-
-## Running a test
-
-No second machine or second copy needed — two processes on one PC over
-127.0.0.1. `~` opens the console. Everything is session-only; a relaunch
-resets all of it.
-
-| # | Where | Do |
-|---|---|---|
-| 1 | Explorer | `tools\host.bat` |
-| 2 | host menu, `~` | `sdmp_ipdriver` |
-| 3 | host menu, `~` | `sdmp_host` |
-| 4 | host | **F8** — want `driver=IpNetDriver` |
-| 5 | host menu | Continue / Load — start the game normally |
-| 6 | Explorer | `tools\second-instance.bat` |
-| 7 | client menu, `~` | `sdmp_ipdriver` |
-| 8 | client menu, `~` | `open 127.0.0.1:7777` |
-| 9 | **host**, `~` | `sdmp_hostspawn2` |
-| 10 | client | click **Continue** if the menu is still up |
-| 11 | **client**, `~` | `sdmp_input2` |
-| 12 | **client**, `~` | `sdmp_ui` |
-| 13 | **host**, `~` | `sdmp_netperf` |
-
-Order matters at step 3: `open <map>?listen` reloads the map, and SurrounDead's
-world isn't in the map — it's built by the load-save flow. Hosting after you've
-started playing throws the world away.
-
-`sdmp_ipdriver` goes in **both** instances; each process has its own copy of
-the array.
-
-## Commands
-
-| Key | Command | Does |
-|---|---|---|
-| F7 | `sdmp_diag` | Full dump — CDOs, class chains, actor sweep |
-| F8 | `sdmp_net` | Driver, connections, authority, pawn, role |
-| F9 | `sdmp_drivers` | Dump `GEngine.NetDriverDefinitions` |
-| — | `sdmp_ipdriver` | Force IP net driver (F10 is taken by the console) |
-| — | `sdmp_host` | Travel to PersistentLevel as a listen server |
-| — | `sdmp_hostspawn2` | Host: set `DefaultPawnClass`, `ServerRestartPlayer` |
-| — | `sdmp_input2` | Client: input mode + `IMC_General` |
-| — | `sdmp_ui` | Client: `Client_AddUI` and the update RPCs |
-| — | `sdmp_netperf` | Host: report and raise net driver throttles |
-| — | `sdmp_funcs` / `sdmp_pawnfuncs` / `sdmp_animfuncs` | Enumerate UFunctions |
-| — | `sdmp_fine3` | Position trace with world time |
-| — | `sdmp_pos` / `sdmp_track_host` / `sdmp_track_client` | Position traces |
-| — | `sdmp_move` / `sdmp_ping` / `sdmp_priority` | Movement and net numbers |
-| — | `sdmp_rootmotion2` | Root motion mode |
-| — | `sdmp_repossess` / `sdmp_reown` | Redo the possession handshake |
-
-Enumerating UFunctions on a class chain is what found `ServerRestartPlayer`,
-`Client_AddUI` and the `Svr_RequestRespawn_*` family. It has been the single
-most productive technique here — reach for it before theorising.
+`SteamCore_5.3` is linked into the shipping exe — `CreateLobby`, `JoinLobby`,
+`RequestLobbyList`, `InviteUserToLobby`, `GameLobbyJoinRequested`. Reflected
+UFunctions, so UE4SS Lua can call them. That's the session layer. Not yet used.
 
 ---
 
 ## Open problems
 
-### 1. Client movement stutters — UNSOLVED, eight theories dead
+### 1. Client movement stutters — narrowed to the client, cause still open
 
-The client's own character freezes briefly mid-run then catches up. The host is
-smooth, and the host's character *seen from the client* is also smooth. Only
-the client's own pawn is affected — which is backwards, since that one is
-locally predicted and shouldn't care about the network at all.
+Measured with `sdmp_snaptrace` (per frame, from `BP_PlayerCharacter_C:ReceiveTick`)
+and a host-side twin (`HT:` lines) tracing the server's copy of the client.
 
-Ruled out by measurement, not assumption:
+What's now established:
 
-| Suspect | Finding |
-|---|---|
-| Position divergence | Client and server agree exactly |
-| Sprint speed not replicating | `MaxWalkSpeed=750` on both sides |
-| Server tick rate | Was 30, raised to 60 then 120, no change |
-| Bandwidth | `MaxClientRate` was already 1e9 |
-| Actor priority starvation | Was `NetPriority=3`, `NetUpdateFrequency=100`; forcing 20 / always-relevant / 120 changed nothing |
-| GPU / frame rate | Host 7.55 ms, client 5.77 ms — both over 130 fps |
-| Dropped frames | Measured the video frame by frame: zero drops while running |
-| Ownership / possession | `Owner` and `Controller` correct on both sides; forced re-possess changed nothing |
-| Generic transform replication fighting prediction | `SetReplicateMovement(false)` changed nothing |
-| Root motion | `AnimInstance.RootMotionMode = 3` (montages-only, net-safe), `IsPlayingRootMotion=false` |
+- ~30-40 snaps per 2s of running at 240 fps. In a normal run: a ~10 unit
+  forward shove landing on a `ClientMoveResponsePacked`, then a ~6 unit pull
+  back a few frames later.
+- **Not server corrections:** with `bIgnoreClientMovementErrorChecksAndCorrection`
+  + `bServerAcceptClientAuthoritativePosition` on the host, snaps are unchanged
+  (32 vs 31), now all pull-backs.
+- **The server's copy is fine:** it advances only when a move packet lands
+  (~1 frame in 4, even ~7 unit steps, never backward). Normal.
+- **Both sides agree** on position (within ~20 units), speed, `MaxWalkSpeed`
+  (400 walk / 750 sprint) and `MaxAcceleration` (800) — `MON` lines.
+- **Replicate movement off is not a fix:** snaps go to 0, but the server stops
+  simulating the client entirely (host copy frozen) and the client moves
+  ~10,000 units/s at a reported 400. That's the "super speed + black flashing".
+- **Not move combining:** `p.NetEnableMoveCombining 0` made it worse (81 snaps).
+- At 60 fps (`t.MaxFPS 60`) the pattern becomes frames with **zero** movement
+  followed by a **double** step (25 units = 2 × 12.5) — the position alternately
+  stalls and catches up while rotation keeps turning smoothly.
 
-**Important caveat on the remaining evidence.** The one measurement pointing at
-a movement fault — position advancing in `0 … 31` chunks — may be an artifact
-of how it was sampled. `LoopAsync` sleeps on a worker thread and queues onto the
-game thread; if the game thread drains several queued callbacks in one frame,
-consecutive samples read the same position and the next batch jumps. That is
-exactly the pattern observed. `sdmp_fine3` records world time with each sample
-to settle it: no time passing between "stalled" samples means the instrument
-was measuring itself.
+Later runs (2026-10-05, all at a 60 fps client cap):
 
-**Next step:** run `sdmp_fine3`. If it shows batching, the movement theories
-were chasing nothing and the hunt moves to animation, camera or mesh
-interpolation. If time advances while position doesn't, the stall is real.
+- Stalled frames have normal 17 ms dt; the pawn moves exactly 0/1/2/3 frames'
+  worth. Mesh follows the actor, so it's on screen.
+- With corrections off: 0 catch-ups but stalls remain → frames of movement are
+  genuinely lost; corrections were putting them back.
+- On a stalled frame velocity/accel/input are all normal (velocity even
+  advances), but neither the actor nor `GetLastUpdateLocation()` moves.
+- Ruled out: saved-move starvation (acking every move: 77 vs 75 stalls), move
+  combining (off = worse), `bJustTeleported`, any game Blueprint function
+  (hooked all 849 on character + controller: flat correlation), CMC/tick config
+  (stock, everything ticks every frame), host send rate (`MaxNetTickRate 60`).
+- **Host frame rate looked like the lever, then didn't reproduce**: host capped
+  60 gave 1 stall once and 80 the next run.
+- **Both instances at `scalability 0` + `r.ScreenPercentage 50`**: stalls dropped
+  to 38–50 (from 70–80), whole game much smoother, black flashes gone.
 
-### 2. Zombies chase the client but never attack
+**Current read:** a large part of what we've measured is two UE5 instances
+fighting over one GPU/VRAM on Mason's PC (variance run to run, black flashes,
+streaming crash while sprinting). A residual client-only hitch remains. Can't
+separate the two without a second PC. Options: client-side visual smoothing of
+camera + mesh, or ship the beta with stall telemetry and get numbers from real
+two-PC sessions.
 
-Untouched. Was dropped mid-investigation on a theory (position divergence) that
-later proved wrong, so it has never actually been looked at. Gameplay-blocking,
-and probably more tractable than the stutter — it's a damage and perception
-path, not engine internals. Health never dropping is likely downstream of this
-rather than a separate bug, though note `Client_UpdateHealthUI` needs a
-parameter that was never passed, so the bar may also just not update.
+Diagnostics in the build: `sdmp_snaptrace` (+ `ST raw`, `ST stall`, `ST corr`),
+`MON`, `HT` and `CFG` (the last three are switched off in auto mode to keep
+runs light). Auto mode now starts both instances at low graphics.
 
-### 3. Everything is a console command
+Also seen: while sprinting the host sends `Client_UpdateStaminaUI` ~120/s
+(every server frame). Network waste; throttle it.
 
-Nothing is automatic. A real mod does all of this on possession, not by hand.
-The `sdmp_*` commands are a test harness, not the product.
+### 2. Zombie attacks on clients — damage fixed, swing animation mirrored (untested)
+
+Decompiled `BP_MasterZombie` (Rust `unreal_asset` with a patch to skip empty
+unversioned property blocks; scratch tool, not in repo). The attack is all
+animation and nothing is replicated:
+`AttackPlayer` (BT task, ~every frame) → if `CanAttack?` and not
+`Start_Attacking`: set it, `PlayAnimMontage(random AttackMontage)`, delay
+`TimeBetweenAttacksMin..Max` (1.45–2.05 s), clear it. The montage's
+`AnimNotify_ZombieAttack*` notifies run `LeftArmTrace`/`RightArmTrace`/`AttackTrace`
+→ `Event_OnHit` → `ApplyDamage`. **No authority check anywhere.**
+
+- **Why clients took no damage:** the host only animates zombies it can see, so
+  a zombie swinging at an off-screen client plays a frozen montage and no notify
+  fires. **Fix (`zombieAnimFix`, always on, host only):** zombies within 50 m of
+  a remote player get `VisibilityBasedAnimTickOption = 0` and URO off; restored
+  when nobody's near. Confirmed: client takes damage.
+- **Why clients see no swing:** the montage only plays on the host.
+  **Fix (`zombieSwingMirror`, always on, clients only):** a live zombie within
+  160 units of any player and moving < 150 u/s swings locally on the same
+  rhythm, plus the attack sound. Client zombie copies get `DamageToDo = 0` /
+  `DamageMultiplier = 0` first so the local notifies can't hurt anyone
+  (`ApplyDamage` with 0 is a no-op). Heuristic; may swing slightly out of sync.
+- `zombietest.bat` runs the zombie test (`-sdmptest=zombie`): `ZT`/`ZP` lines on
+  the host, `ZA` lines on the client, `ZF` when the anim fix kicks in.
+- `Client_UpdateHealthUI` still needs a parameter that was never passed.
+
+### 2b. Downed / revive — works (downedtest passed 2026-10-05: down → revived in 5 s → down → bled out → host re-possessed)
+
+- Co-op only (host with a remote player). A hit that would kill you downs you
+  instead: crouched crawl at 70, no jumping, 60 s bleed-out, zombie hits take
+  2 s off. A partner crouching within 2 m for 5 s revives you at 30 HP.
+- Host-authoritative. Lethal damage caught in a **pre** hook on native
+  `GameplayStatics:ApplyDamage` (UE4SS: hooks on Blueprint functions only run
+  *after* the function; native `/Script/` ones get pre + post and can change
+  params). Slow drains are caught by a health ≤ 2 watchdog.
+- State goes out through **`PlayerState.Score`** (unused by the game):
+  0 = up, 100+N = down N s left, 1000+P = being revived P %. Each machine
+  enforces its own pawn (crouch, speed, jump) and shows notifications through
+  the game's `GameFunctionLibrary.CreateNotificationUI`.
+- **Game bug found:** player death calls `GetPlayerController(self, 0).UnPossess()`
+  and uses player 0's passive skills/tech tree. On the host that's the host,
+  so a client dying takes the host's character away. Bleed-out re-possesses
+  the host's pawn after. The same `GetPlayerController(0)` pattern is in
+  damage (toughness multiplier) and Deathbringer, so clients get the host's perks.
+- **Joiner death & respawn (works, downedtest 2026-10-20):** the game's own
+  respawn is single-player — joiner's Respawn button → `Svr_RequestRespawn_*` →
+  `SD_GameInstance.Survival_Respawn`, which spawns a body and has
+  **GetPlayerController(0) (the host) possess it** and runs the host's
+  `Death_PlayerStats`. So: joiners hide `RespawnScreen_C` / `ScreenPermadeath_C`
+  (RS: lines) and the host respawns them itself 10 s after death
+  (`UnPossess` + `GameMode:RestartPlayer`), then the join handling moves the new
+  body next to the host and resends clothing; the joiner re-runs input + HUD
+  when its pawn changes. Respawned 10 s after death, ~300 from host, 100 HP.
+- Host passive skills: death sequence calls `GetPlayerController(0)...
+  ResetPassiveSkills()`. Host snapshots its PassiveSkillsComponent numbers just
+  before a joiner's death and restores them at 0.3 s and 2 s (logs only if
+  something changed — not yet seen changing).
+- Decompiler: `um/` patch keeps partial bytecode; UE 5.3's `EX_BitFieldConst`
+  (0x11) isn't supported, so some ubergraphs decode ~88 %.
+- Test: `tools\downedtest.bat` → `DT` / `DN` lines, `DT RESULT`. `sdmp_down`
+  console command downs everyone (host).
+
+### 2c. Late-join visuals
+
+- **Client-only ghost character (fixed):** the client runs
+  `SD_GameInstance:Survival_SpawnPlayer` off the same save and spawns its own
+  character where the host stands (role Authority on a client, invisible to
+  everyone else). Clients now destroy locally-owned `BP_PlayerCharacter_C`s.
+  Better long-term: stop that call on clients at the source.
+- **Host looks naked to clients (fix untested):** clothing is
+  `Svr_AttachClothing` → `MC_AttachClothing(comp, mesh, Parts, IsMale, BodyPart,
+  UpdateAll)`; the host dresses before anyone joins, so joiners never get it.
+  Host replays every skeletal mesh component's current mesh through
+  `MC_AttachClothing(..., BodyPart=None, UpdateAll=false)` 5 s and 15 s after a
+  join (`CS:` log lines, `sdmp_clothes` to force). Material/colour changes
+  (`SetMaterial`, skin colour) are not covered yet. **Works** once sends are
+  batched (see MaxRPCPerNetUpdate gotcha) — joiner sees shirt/jeans/shoes.
+- **Equipped gear (cap, mask, dry bag, bat, flare gun, flashlight)** are
+  `BP_*Pickup_C` item actors attached + SetOwner'd to the character, spawned
+  with **bReplicates=false**. Host now `SetReplicates(true)` on any attached
+  Pickup in a player's `Children` every 2 s during co-op → joiner sees them.
+  The socket replicates but the attach offset does not (even with
+  SetReplicateMovement), so joiners apply it themselves from the item's
+  `BP_JigPickupComponent.ItemDataAsset.EquippedTransform`, and make other
+  players' gear visual-only (no physics/collision - also stops "picking up"
+  someone's worn cap). Verified on screen: cap, skull mask, dry bag, flare gun,
+  bat all correct. `sdmp_gear` / `GEAR` / `GEARX` lines.
+- **PRESS ANY KEY leftover (fixed):** `PressAnyKeyWidget_C` removed once a
+  player character exists.
+- **Time of day (fixed):** Ultra Dynamic Sky has its own replication
+  (`Replicated Time of Day`, period 1 s) but the joiner's sky is a local copy
+  (role 3) stuck at the default 900 — the host's sky never reaches it (likely
+  relevancy: actor near origin, players ~150k units out). Host now publishes
+  `PlayerState.Score = 10000 + TimeOfDay` once a second while not downed;
+  joiners set their sky's `Time of Day` when off by > 5. Score scheme:
+  0 up, 100+N down, 1000+P being revived, 10000+T host's clock (= up).
+- **Weather (works natively, verified 2026-10-20):** Ultra Dynamic Weather
+  replicates on its own. Host `Change Weather(Rain_Thunderstorm)` and
+  `(Sand_Dust_Storm)` showed up on the joiner within seconds. The top-level
+  floats (`Rain`, `Cloud Coverage`...) are not the live state; don't sync them.
+  `sdmp_storm` (host console) rolls a thunderstorm to re-check.
+- **Joiner keeps the MainMenu world's sky + weather alive** (parked at
+  9999,9999,9999, set to a storm). Harmless visually, but any
+  `FindAllOf("Ultra_Dynamic_Sky_C"/"_Weather_C")` must skip
+  `/MainMenu` full names — use `CS.inPlayWorld` / `CS.playWeather`.
+- `sdmp_sky` dumps sky/weather props — reading all of them crashed a joiner
+  once (null struct read); console-only now, don't run it automatically.
+
+### 3. Real join flow (play mode) — works on one PC (playtest.bat, 2026-10-20)
+
+Same host/client step machines as auto mode, with `A.play = true` and the test
+parts skipped (no god, no auto-Continue, no quitting, no handoff files):
+
+- **Host:** `sdmp_host` in the main menu console (or `-sdmpplay=host`) → IP
+  driver, listen travel → the player presses Continue/Load themselves → joiners
+  get DefaultPawnClass + ServerRestartPlayer, are teleported next to the host,
+  net throttles raised, clothing resent; downed system always on.
+- **Joiner:** `sdmp_join <ip[:port]>` (or `-sdmpplay=join:<ip>`) → IP driver,
+  Entry hop, GC, async net loading off, nav auto-create off, `open ip:7777`
+  (retries every 45 s, gives up at 2 min), then menu removed + input + UI.
+  Ghost character removed, clothing watch, zombie swing mirror.
+- `tools\playtest.bat` runs it on one PC (host first, key press, then joiner).
+  `-sdmplowgfx` = scalability 0 + 50 % screen percentage.
+- Old manual `sdmp_host` (listen travel only) is now `sdmp_host_raw`.
+- Over the internet the host needs UDP 7777 forwarded; SteamCore lobbies are
+  the eventual answer.
 
 ### 4. Other known gaps
 
-- The client's main menu stays up until you click **Continue**, which runs the
-  *client's own* save-load flow. Should be suppressed for clients.
-- Players spawn at a PlayerStart, ~2.5 km from the host. Should spawn together.
+- Players spawn at a PlayerStart ~2.5 km from the host. Auto mode teleports them
+  to the host; the game also has `SD_GameInstance:Survival_SpawnPlayer` /
+  `GameMode_SpawnPlayer`, possibly a cleaner route that also sets up UI.
 - `ShowCompassWidget` and the `Client_Update*` RPCs want parameters we haven't
   worked out.
-- Saves for non-host players: untouched. EasyMultiSave documents MP support but
-  saves per-actor.
-- ~11 interactable classes have no authority model: `BP_POIManager_C` (187),
-  Laboratory lights and switches (~250), `BP_Ladder_C` (48),
-  `BP_LaboratorySlidingDoor_C` (39), `BP_LockedDoor_C` (20), `BP_ZombieDoor_C`,
-  `BP_ToolRequired_*`, `BP_WaterWell_C`. The Laboratory is the worst — it's
-  effectively a single-player set piece.
+- Saves for non-host players: untouched.
+- ~11 interactable classes have no authority model (`BP_POIManager_C`,
+  Laboratory lights/switches, ladders, doors, `BP_WaterWell_C`).
+- Visible fog/background choppiness right after the client spawns, settles once
+  it moves (likely streaming after the teleport).
 
 ---
 
 ## Gotchas that cost time
 
-- **Shipping builds compile logging out.** `-log` produces nothing; `Saved\Logs`
-  stays empty. Everything must come through `UE4SS.log`.
-- **UE 5.3 changed arities.** `BeginDeferredActorSpawnFromClass` takes 6 args
-  (added `TransformScaleMethod`), `SetInputMode_GameOnly` takes 2. Silent
-  failures otherwise — `pcall` everything and log the result.
-- **Enum properties come back as wrappers,** not numbers. Unwrap with `get()`
-  before believing a value.
-- **`LoopAsync` + `ExecuteInGameThread` can batch onto one frame.** Don't use it
-  for timing-sensitive traces without recording world time.
-- **Clients have no PlayerController for other players.** Anything iterating
-  controllers can never see a remote character; enumerate `Character` instead.
-- **The user config `Engine.ini` does not survive.** The game re-serializes it
-  on exit and drops sections it doesn't track. Patch live objects instead.
-- **Git leaves lock files** in this repo because the folder mount can't delete.
+- **A null UObject wrapper is not `nil` in Lua, and touching it is a native
+  crash `pcall` can't catch** (EXCEPTION_ACCESS_VIOLATION reading 0x18 — the
+  FName offset). Always `IsValid()` before `GetFName`/`GetClass`. `className()`
+  now does this.
+- **Never manual-spawn a pawn for a joiner that's still loading.** The old
+  `hostSpawn2` fallback spawned a character every second for a dead connection
+  (42 of them; the host died).
+- **BP function hooks go stale when their class is unloaded** (e.g. after a map
+  hop) and crash. Register BP hooks only after the final world is loaded; hook
+  `SD_GameInstance` (survives map loads) for anything earlier.
+- **Shipping builds compile logging out.** Everything comes through `UE4SS.log`.
+- **UE 5.3 changed arities.** `BeginDeferredActorSpawnFromClass` takes 6 args,
+  `SetInputMode_GameOnly` takes 2. `pcall` everything and log the result.
+- **Enum properties come back as wrappers.** Unwrap with `get()`.
+- **`LoopAsync` + `ExecuteInGameThread` can batch onto one frame.** Use a
+  per-frame hook (`ReceiveTick`) for timing traces.
+- **Clients have no PlayerController for other players.** Enumerate `Character`.
+- **The user config `Engine.ini` does not survive.** Patch live objects instead.
+- **`net.UsePackedMovementRPCs 0` doesn't take effect on the host** at runtime,
+  so acks and corrections can't be told apart from the client log.
+- **Never use LoopAsync for always-on work.** Its callback runs Lua on a worker
+  thread in the same state the game thread uses for hooks; with several loops
+  running the state corrupted ("FindAllOf cannot be called with 0 parameters")
+  and the host crashed every ~7-8 min (0xffff... reads). The installed UE4SS
+  (dev build, reports 3.0.1) has `LoopInGameThreadWithDelay` /
+  `ExecuteInGameThreadWithDelay` — use `gameLoop()` / `gameDelay()` in main.lua.
+  12-minute soak clean after the switch.
+- **device_commit_files by stagedPath can deliver a stale cached file** even
+  under a new name; SendUserFile → commit by fileUuid works. Always md5.
+- **Unreal drops unreliable multicasts past `net.MaxRPCPerNetUpdate` (default 2) per actor per net update.** The clothing resend fired 28 MC_AttachClothing at once and only 2 arrived. Host now raises it to 16 and drains a queue 2 per pawn per 0.25 s.
+- **Old movement test (`test.bat` with no args) now crashes** both instances during the scripted sprint/snaptrace (host 0xffff…, client 0x90). Old diagnostics, not beta code; retire or fix.
+- **Auto-mode host runs with `god`** (bCanBeDamaged=false), so it never takes damage in tests; `downedtest.bat stay` toggles it off at the end.
+- **Verify deploys by md5.** One device_commit_files pushed a stale copy of main.lua (the outputs file was overwritten right before the commit); deploy from a fresh filename and md5sum both copies on the device.
+- Each instance writes `ue4ss/Mods/SDMPDiag/sdmp_host.log` / `sdmp_client.log` (the shared UE4SS.log gets wiped by the second instance).
+- **Git leaves lock files** in this repo when committed from the Claude side.
   After a Claude-side commit: `rm -f .git/HEAD.lock .git/objects/maintenance.lock`
   and `find .git/objects -name 'tmp_obj_*' -delete`.
+
+## Beta prep (2026-10-20, r35-r48)
+
+Verified by automated runs on one PC (downedtest / doortest / persisttest / playtest):
+
+- **Revive, both directions.** Host revives joiner and joiner revives host,
+  using the real crouch RPC (`Svr_Crouch`) and also just standing still next to
+  them (speed < 40). Range 260 (2D) / 200 Z, 1 s grace before progress resets,
+  hits don't drain the timer while a revive is in progress. `DN:` log line every
+  2 s while someone is down says why a revive is/isn't happening.
+- **Friendly fire off by default** (`DN.friendlyFire`, `sdmp_friendlyfire`,
+  config). Watches ApplyDamage and ApplyPointDamage; a hit counts as
+  player-on-player if the instigator is a PlayerController or the causer (or its
+  owner chain) is a BP_PlayerCharacter.
+- **Host death.** Bug found: the host's serving step treated the dead host's own
+  pawnless controller as a joiner and ServerRestartPlayer'd it behind the death
+  screen, which broke the Respawn buttons. Local controllers are skipped now;
+  host dies -> stays dead -> `Survival_Respawn` brings it back, joiner unaffected.
+- **Joiner placement.** `A.hostSpot()` only teleports joiners next to a live host
+  at a sane location (a dead host's body can be at the origin -> joiner fell forever).
+- **Doors (DR module).** 92 door actors on the map. MC-based classes (Warehouse,
+  BarrierGate, ContainerDoors, Hangar, Keycard(+Child), Keypad, Buildables) only
+  need replicating. Local-only classes (BP_LockedDoor, Lab Sliding/Secure/Entrance)
+  are hooked: joiner's `Event_Door` -> Jig `SERVER_ForwardInteract(door, tag, {})`
+  (reliable, carries an actor) -> host's `OnServerExecuteInteract` post-hook ->
+  host runs `Event_Door` -> replicated door components move on the joiner. 2.5 s
+  later the host "nudges" the parts (+0.05 yaw and back) so a joiner whose local
+  copy went the other way snaps to the host's pose. Doors within 60 m of a joiner
+  get `SetReplicates(true)` + `SetIsReplicated(true)` on their components (works
+  for level actors: client role becomes 1).
+- **Menu keys + config.** F7 host / F8 join from the main menu, `config.txt` next to
+  the mod (join_ip, friendly_fire, bleed_out_seconds, revive_seconds, debug,
+  joiner_saves). Note: UE4SS keybinds fire in EVERY running instance, so on one
+  PC both copies react - harmless for real players.
+- **Version check.** Joiner sets its PlayerName to `SDMP-<computer>-<user>@<ver>`
+  via `ServerChangeName`; host warns on mismatch. `SDMP_VERSION` at the top of main.lua.
+- **Quiet logs** unless a test run or `debug=true` (QUIET patterns in `log()`).
+- **HUD**: `ShowCompassWidget(true)`, `Client_Update*UI(value)` now get their params.
+- **Release**: `python tools/make_release.py` -> `dist/SurrounDeadCoop-<ver>.zip`
+  (UE4SS from tools/UE4SS-dev.zip minus .pdb, our settings ini, mod renamed
+  SurrounDeadCoop, README from tools/release/README.txt).
+- test.bat with no test name now prints usage (old movement run retired).
+
+Still open:
+- Wells (`DrinkWater` runs on the joiner only), building, other world
+  interactions: host-only for now.
+- Zombie swing on the joiner still looks off. Stamina RPC (~2 KB/s, unreliable) left alone.
+- Steam invites: not started (IP + port forward / virtual LAN for now).
+
+
+## Joiner saves - working (2026-10-21, r49/r50)
+
+On by default (`joiner_saves=false` turns it off). The game keeps the host's
+character in an in-memory Easy Multi Save object (`Save_Player_C`, found with
+FindAllOf, skip the Default__), and Jig's `LoadJigComponent` reads FROM it.
+- Save (host, every 30 s, joiner alive + loaded + not down): new
+  `CreateSaveGameObject(Save_Player_C)`, copy the joiner comp's
+  MainJigContainers / MainContainersIDs / InventoryWeight into
+  MainJigContainers / MainUIDs / Weights (UE4SS TArray-to-TArray assignment
+  works), `SaveGameToSlot("SDMP_<id>")`, plus stats in `sdmp_save_<id>.txt`.
+- Load (new body, 8 s after it appears): back up the live save's 3 arrays into a
+  temp object, copy the joiner's slot in, call `jig:SERVER_RequestDataFromSave(jig)`
+  on the joiner's component (the game's own load: InitNoStartingItems,
+  LoadJigComponent, OnLoadSavedDataRequested, CLIENT_ContainerDataResponse),
+  copy the host's arrays straight back. Load ONCE - reloading on a shortfall
+  made it worse.
+- persisttest: fresh body got 28 of the host's 29 items + clothes, still 28
+  12 s later (the missing one is a duplicate UID of an item the host still has).
+- Death -> respawn starts fresh (st.died), the next save overwrites.
+- Identity: joiner calls `ServerChangeName("SDMP-<computer>-<user>@<ver>")`.
+
+## 2026-10-21 later (r51-r56)
+
+- **Wells work for joiners natively** (welltest: joiner thirst 40 -> 99.9 on the
+  server). The well is a proper Jig MP interactable (OnRequestServerInteract ->
+  OnServerExecuteInteract with CurrentActor = the joiner).
+- **Zombie swings now follow the host's real attacks.** Host hooks
+  `/Script/Engine.Character:PlayAnimMontage`; for a zombie playing one of its
+  AttackMontage entries it sets `AnimRootMotionTranslationScale` =
+  1 + (flip*500 + index)/1e6 (replicated to simulated proxies, push-model dirty +
+  ForceNetUpdate). Joiners play that montage when the value changes; the old
+  "stopped + close" guess only runs until the first signal arrives. zombietest:
+  15 of 17 client swings came from the host signal.
+- **Host stuck on a loading screen** in tests: the host window had started
+  MINIMIZED and the game's loading screen doesn't advance while minimized. Not
+  a mod bug; restore the windows after launching a test. The host init step now
+  also waits for the main menu (MainMenu_C level + no LoadingScreenWidget in the
+  viewport) before the listen reload, and retries the reload twice if it lands
+  on a bare level (< 200 actors) with no menu.
+- New tests: `welltest.bat` (test.bat well).
+
+## Loot (2026-10-21, r57-r71)
+
+- **Joiners can search loot containers and take items (checked by hand on screen).**
+  Joiner held **F** ("Search Container", 4 s hold) on a dumpster: loot window
+  opened with 5 items; `E` (Loot All) moved items into its inventory, and the
+  host's joiner save counted them (0 -> 2) so they're server-side.
+- Loot All on the joiner moved **one item per press**. Not yet compared with
+  single player; might be the client waiting on each server response. Check.
+- Container plumbing: `BP_LootContainer_C` (Inventory/Containers), vars
+  `IsHeld`, `DurationToHold`=4, `HoldToInteractTimer`, `ContainerLooted`,
+  `CurrentActor`, `LootTable`; jig `Looted?` + `RefillContainerTimerInSeconds`
+  replicate to the joiner. Joiner's search goes out through its own jig
+  `SERVER_ForwardInteract(container, tag, payload)` -> host
+  `OnServerExecuteInteract(Option, ByActor=joiner)`. Contents come back via
+  `SERVER_RequestData` / `CLIENT_ContainerDataResponse`.
+- **Scripts can't fake the search.** Calling OnExecuteInteract / OpenContainer /
+  OnServerExecuteInteract by hand never generates loot, not even on the host -
+  the hold timer needs a real key held. loottest therefore only checks the
+  network half: `LOOT RESULT joiner search request reached the host -> PASS`.
+- Ground pickups: none near the test spawn (13 pickup comps, all attached or
+  ownerless), so picking up off the ground is still untested.
+- Interact key is **F**, not E.
+- **Remote driving got workable:** `sdmp_face` (dev console, F10 opens the
+  console; type with single key presses, `shift+minus` for `_`) turns the local
+  camera to the nearest loot container (host also steps next to it). Camera
+  can't be turned with the mouse over remote control.
+- **Test runner:** `research/stage/testrunner.bat` (gitignored) - double-click
+  once, then write a test name to `research/stage/run_next.txt` (e.g. `loot`,
+  `loot stay`) and it runs `tools/test.bat` with it. Avoids flaky Explorer
+  double-clicks.
+- Client waits 480 s (was 240) for the host to be ready.
+- **Deploy gotcha again:** committing `outputs/main.lua` by stagedPath pushed an
+  OCT 5 copy into BOTH the repo and the game (caught by md5, fixed). Always use
+  a fresh `outputs/rNN/main.lua` path and md5 both copies after.
+
+## Building (2026-10-22, r72-r75) - joiner building fixed
+
+- **Bug (confirmed by buildtest before the fix):** a joiner's build never
+  appeared. `BuildingComponent.Event_LaunchBuildMode(DA, Replacing?, ReplacingActor)`
+  is a client RPC, so only the joiner's copy of its component gets `DARef`;
+  the click sends `Svr_SpawnBuild(transform)` and the host's `SpawnBuild`
+  spawns `DARef.BuildActorClass` = nothing. Same gap breaks "move a build"
+  (host spawns a new one instead), and `SpawnBuild` only takes the item when
+  the builder is locally controlled (joiner builds would be free; it also uses
+  `GetPlayerCharacter(0)` for the item lookup).
+- **Fix (BD module):** joiner post-hooks `Event_LaunchBuildMode` and sends the
+  build through its jig `SERVER_ForwardInteract(controller, Option1, payload)`.
+  **Payload arrays (DataName/DataValue) arrive EMPTY when filled from Lua**;
+  only the Guid `UID` gets through, so the message rides in it: A = "SDMB"
+  new / "SDMM" move, B = FNV-1a hash of the DA path, C/D = X/Y of the build
+  being moved. A new build sends a second forward whose Guid is `BuildUID`.
+  Host hooks the jig forward, finds the DA by hash among loaded
+  `JigsawItem_DataAsset_C`, sets the joiner comp's `DARef` /
+  `ReplacingObject?` / `ReplacingActor`, and after the joiner's
+  `Svr_SpawnBuild` calls `SERVER_RequestConsumeItem(jig, uid, 1, "")` on the
+  joiner's jig. Controller as the actor: the player character implements
+  OnServerExecuteInteract, so don't forward with the pawn.
+- buildtest: joiner launches campfire build mode + Svr_SpawnBuild in front of
+  itself -> host 0 -> 1 campfire, joiner sees it too. PASS.
+- Not yet checked: item really used up (test has no item, UID 0), moving a
+  build as the joiner.
+- `testrunner.bat` gets closed between sessions; relaunch from Explorer
+  (Quick access "kenshi-autopilot" -> click "dev" breadcrumb is the fastest
+  route). Grant `surroundead-win64-shipping.exe` too, or the game windows are
+  hidden from screenshots.
+
+### Building verified with a real item (2026-10-22, r76-r84)
+- Joiner got the host's inventory via `persist stay` (incl. DA_Tent3), then
+  built it the game's way (BuildUID + Event_LaunchBuildMode + Svr_SpawnBuild):
+  tent appeared on the host, host took the item (joiner 28 -> 27, Tent3 gone).
+- Joiner then moved the tent (Event_LaunchBuildMode(DA, true, tent)): still
+  one tent, now 300 units over. No duplicate.
+- A joiner's own jig keeps items in `LocalJSIContainers` (UObjects), not
+  `MainJigContainers` (empty on the client). Item UID field in container items:
+  `UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68` (Guid).
+- **File commands (dev):** write `host:<cmd>` or `client:<cmd>` to
+  `ue4ss/Mods/SDMPDiag/sdmp_cmd.txt`; the matching instance runs it within 1 s.
+  Commands: inv, uid, buildreal, movereal, builds, jig, give. Use these instead
+  of typing into game windows - remote keyboard/mouse focus between the two
+  windows is unreliable (the focused game keeps the cursor).
+- Closing test windows: F10, then `quit` typed as single key presses.
+- Fixed: persisttest in `stay` mode re-ran its result + slot dump every second
+  forever; the host crashed on quit once (UE4SS stack). Now runs once.
+- sdmp_give (spawn a campfire kit by a joiner + server-side pickup) did NOT
+  put the item in the joiner's inventory; ground pickups for joiners are still
+  unverified. (Superseded below - scripted spawns aren't real items.)
+
+## Ground items, Steam join (2026-10-22, r85+)
+
+### Dropped / ground items - fixed, `test.bat pick` PASS both screens
+- **Pickups spawn with replication off** (like gear). A joiner never saw
+  anything dropped. Host now `SetReplicates(true)` + `SetReplicateMovement` on
+  loose pickups (unattached `BP_JigPickupComponent_C` owners, play world) within
+  80 m of a joiner, every 2 s (`groundReplicate`, `GROUND:` lines). Level items
+  keep their identity. Verified: joiner sees the host's drops, host sees the
+  joiner's.
+- **How a pickup really works:** client `OnExecuteInteract` -> its jig
+  `SERVER_RequestAddActorToContainer(ActorRef, ...)` (or
+  `SERVER_RequestActorAddStackItem` when it stacks) -> server adds the item,
+  **removes the actor's pickup component and parks the actor at 0,0,0** (item
+  actors are reused, not destroyed) -> `CLIENT_AddActorToContainerSUCCESS` /
+  `CLIENT_AddStackActorResponse(Success, ...)` on the picker. The parked actor
+  is out of the joiner's net range, so the joiner's copy froze on the ground.
+- **Fix (in BD module, `PK:` lines):** joiner post-hooks both success callbacks,
+  hides its own copy (hidden + no collision) and tells the host through the
+  build channel (Guid A = "SDPK", B = FNV hash of class, C/D = X/Y). Host also
+  remembers every joiner `SERVER_RequestAdd*` actor (`BD.reqs`) and hides the
+  joiner's newest request of that class. Component searches can't find it - the
+  component is already gone by then.
+- **Guid fields come back unsigned.** A negative int sent in a Guid returned as
+  a large positive one, so hash compares failed. `bdGuid` now reads every
+  field as signed 32-bit (`bdS32`) - also fixes building hashes / moving a build
+  at negative coordinates, which only worked by luck. buildtest re-run: PASS.
+- The stack path fails when the joiner's local inventory is stale (only seen
+  after a scripted `SERVER_RequestDropItem`, which skips the client half of a
+  real drop). The pick test gives the joiner an item type it doesn't carry.
+- Picking "loaders"/magazines: they live inside another item; dropping one
+  removes it and spawns nothing. The test skips them.
+- Not covered by automation: the host picking up its own drop (single-player
+  path, parked actor replicates). **Injected key presses don't work:**
+  `InjectInputVectorForAction` fires (19 injections / 0.3 s) but the game's
+  interact never triggers; `FInputActionValue` can't be built from Lua at all.
+- **Hooking `BP_PlayerCharacter_C:JigMP_OnRequestDropItem` crashed the host**
+  (interface function with an out param). Don't.
+- **`FindAllOf` from inside a network-RPC hook came back empty** once; defer
+  work out of RPC hooks with `gameDelay`.
+
+### Steam join - host side verified, joining needs a second account
+- `test.bat steam` launches the host **through Steam** (`steam.exe -applaunch
+  1645820 ...`); started from test.bat directly, Steam isn't initialised for the
+  game (no persona name, SetRichPresence false, 0 friends).
+- Through Steam: SetRichPresence works, 85 friends, and **with the IP patch
+  skipped the host listens on `SteamSocketsNetDriver`** (Steam P2P relay, no
+  port forwarding).
+- **SteamCore's `FSteamID` has no reflected fields** - it comes back to Lua as
+  `{}` and anything taking one gets a blank id (`BreakSteamID` -> "0", friend
+  rich presence / names read back empty). So lobbies and reading friends'
+  rich presence are out.
+- Working design: host reads its SteamID64 from `<Steam>\config\loginusers.vdf`
+  (entry whose PersonaName matches, else MostRecent), sets rich presence
+  `connect = "+sdmpjoin=steam.<id>"` + `status`. Friends click **Join Game** on
+  the host's profile or accept the invite (**F9** while hosting ->
+  `ActivateGameOverlayInviteDialogConnectString`); Steam starts their game with
+  that string, `boot()` reads `[+-]sdmpjoin=` and joins `steam.<id>:7777`
+  without the IP patch (`A.useSteam`).
+- `config.txt`: `connection=steam|ip` (default ip until a real two-PC Steam
+  join works). `join_ip=steam.<id>` + F8 also goes through Steam.
+- Known gap: if the friend's game is already running, Steam reports the join
+  through `GameRichPresenceJoinRequested`, a delegate Lua can't bind - they
+  need the game closed when they click Join Game.
+
+### Loot All (one item per press) - fixed 2026-10-23, see below
+- The loot window's code only loads when a window first opens (fnProbe finds no
+  "lootall" function before that), and only a real 4 s F hold opens one.
+- In `test.bat loot` both sides now face the container, and `A.ltAuto` scans
+  every 3 s; once the code is loaded it runs `lootprobe` (also a file command):
+  lists the Loot All functions and traces `LT` lines for every item move and
+  reply (`SERVER_RequestMoveItemToAnotherComp`, `CLIENT_MoveToIndexFailed`,
+  `MC_ItemRemoved`, ...). Run `loot stay`, hold F + press E once on each window,
+  then read `LT` lines.
+
+### Stamina RPC - can't fix from Lua
+- `BP_PlayerCharacter` has `Svr_ReduceStamina`; the client most likely calls it
+  every frame while sprinting and the host answers each with
+  `Client_UpdateStaminaUI`. Both are Blueprint calls; UE4SS only post-hooks
+  those, so they can't be skipped or batched. Would need a Blueprint patch in a
+  `~mods` pak. ~2 KB/s unreliable - left alone.
+
+### Dev bits added
+- Tests: `pick` (drop / pickup both ways), `steam` (host via Steam).
+- Helpers: `A.press` (input injection - doesn't trigger interact),
+  `A.faceActor`, `A.fnProbe`, `A.steamProbe3`, file command `lootprobe`.
+- The joiner's saved inventory carries over between test runs, so later runs
+  drop different items - pick tests have to choose items defensively.
+
+## Loot All, vehicles, skills (2026-10-23)
+
+### Loot All - fixed (host-side retry)
+- Cause: the joiner fires one `SERVER_RequestMoveItemToAnotherComp` per item in
+  a burst and only the first of each burst landed on the host. **Fix (`BD.la*`):** host post-hooks that request, records container ->
+  player moves, and 300 ms after a burst re-sends every item still in the
+  container on the joiner's own jig (index -1 first, then 1..40). The RPC's
+  `ToContainer` struct is dead after the call - copy its Guid fields
+  (`BD.laCopy`). Verified by hand: `LA: done, N item(s) moved on retry`.
+- `ForEachUObject` freezes the game ~2 s; a loop of them got the joiner
+  dropped. Removed from lootprobe; never use it in a loop.
+
+### Joiner inventory race (test-side fix, real-play risk)
+- PJ loads a joiner's save 8 s after its body appears and REPLACES the
+  inventory. Anything picked up before that is lost (a combat test emptied the
+  joiner once). Tests now wait for `PJ.st[pid].ready`. Real players picking up
+  in their first ~8 s can still lose it - worth a guard later.
+- Dying drops the joiner's inventory (game rule), and the next save keeps it
+  empty - a downed test run leaves the test joiner with 0 items.
+
+### Vehicles for joiners - fixed, `test.bat vehicle` PASS, real keys checked
+- Getting in is single-player code: `Interact_GetInVehicle` attaches
+  `GetPlayerCharacter(0)` to the car and the vehicle reads that player's keys.
+  On a joiner that only moved a local copy.
+- **Also: every joiner spawns its own copy of each vehicle** (role Authority on
+  the client) on top of the host's replicated one. Joiners now hide + uncollide
+  those (`VH: hid our own copy`), so only the host's cars are interactable.
+- **Relay (VH, BD channel):** joiner post-hooks `Interact_GetInVehicle` ->
+  "SDVE" (class hash + X/Y); host finds the car, attaches the joiner's pawn,
+  `DisableMovement` + collision off. Joiner hooks its
+  `InpActEvt_IA_MoveForward/MoveBackwards/MoveLeft/MoveRight/Jump_*` events
+  (they fire every frame while held) and sends "SDVI" 20x/s on change + 0.5 s
+  keepalive (B = W + S*2 + Space*4, C = steer*1000); host calls
+  `SetThrottleInput/SetBrakeInput/SetSteeringInput/SetHandbrakeInput` on the
+  real car's movement component. `ExitVehicle` post-hook -> "SDVX"; host
+  detaches, re-enables walking + collision, drops them 250 by the driver side.
+- Test: car moved ~3400 on the host, joiner saw it move too, got out 250 away.
+  By hand: F (hold) to get in, W/S/D drove, F to get out, walking after - OK.
+- `ExitVehicle` has an out param: call it as `v:ExitVehicle({})`.
+
+### Joiners' own skills (player-0 perk bug) - fixed, `test.bat skills` PASS
+- Confirmed: 10 damage to a joiner with the host's Toughness at 0.25 took 40;
+  and the HOST earned the joiner's Toughness XP when the joiner got hit.
+- **Fix (PK module, `PERK:` lines):** pre-hook native
+  `GameplayStatics:GetPlayerController`; when the world context is a joiner's
+  character (or an actor it owns) and index is 0, set index to that joiner's
+  controller (`GetPlayerController(1..)` on a listen server). Skipped while the
+  character is dead, so the death code's `UnPossess` still takes the old path
+  the respawn handling expects (downedtest still all PASS).
+- The joiner's controller copy on the host gets the joiner's real numbers:
+  joiner sends PassiveSkillsComponent fields ("SDPS", one field per message,
+  value*1000) and its unlocked skill-tree skills ("SDTT", bit mask over the 11
+  `BP_SkillTreeAsset_C` sorted by name).
+- The host copy's tech tree is never set up by the game. `AssignTechTree` with a
+  nil widget does nothing; with `StaticConstructObject(/Script/TechTree.TechTreeWidget, comp)`
+  it works (`PERK: set up the joiner's skill tree on the host`).
+  `IsTechnologyUnlocked` on an unset tree is safe (false); reading
+  `TechnologyTree:GetFName()` on it crashed the host (null object).
+- XP the host-side code gives the joiner's copy (`AddXP_*` post-hooks) goes down
+  to the joiner on `Client_UpdateOxygenUI` with a value below -1e6
+  (k*1e6 + xp*1000); the joiner adds it with its own `AddXP_<skill>` and
+  re-sends its last real oxygen. Verified with real zombie hits.
+- Hook cost: GetPlayerController is called ~1500/s on the host (HUD, weather...),
+  ~120/s from characters; per-object answers are cached for 2 s.
+- Not covered: level-up popups etc. created from the joiner's controller copy on
+  the host just fail (no local player) - fine.
+
+### Combat - still unverified (needs hands)
+- Equip works for joiners (`SERVER_ChangeActiveSlot`, key 4 = melee, 3 =
+  sidearm). Melee needs RMB held + LMB; scripted swings didn't fire.
+- Firearms send `SERVER_DamageEvent`; melee damage is worked out on the host
+  (`Client_HitUI` / `Client_StrengthXP` come back).
+- To check: `test.bat combat stay` (arms the joiner, freezes a zombie in front
+  of it), then on the joiner: 4, hold RMB, click; 3, aim, shoot. Read `CB`,
+  `CBDMG`, `CB RESULT` lines.
+
+### Crafting - plumbing looks MP-ready, needs one manual craft
+- Jig does crafting as server RPCs: `SERVER_RequestCraftItem(CompRef, CraftIndex,
+  ConsumeUIDs, ...)` -> host `HandleServerFuncRequestCraft` ->
+  `CLIENT_ItemCraftedResponse`. The joiner has 6 `ItemsToCraft`. Always-on `CR:`
+  trace lines now log each request on the host and the joiner's success flag.
+- With the GetPlayerController redirect, host-side crafting code running on a
+  joiner's jig now resolves to the joiner's controller too.
+- Couldn't click in the joiner's inventory over remote control (tabs never got
+  mouse-down events; `GetMousePositionOnViewport` reads ~2x the visual scale on
+  that window). Unknown whether real joiners hit this - check by hand.
+
+### Dev bits
+- Tests: `vehicle`, `skills` (test.bat + testrunner).
+- File command `lua` runs `sdmp_lua.txt` (test runs only) with A, BD, PR, PJ,
+  alog, safe, dnValid, className, myPawn, gameDelay in scope. Remote quit for
+  both windows: `KismetSystemLibrary:ExecuteConsoleCommand(myPawn(), "quit", nil)`
+  via `client:lua` then `host:lua` (pc:ConsoleCommand isn't callable).
+- Other new file commands: `equipprobe`, `equipmelee`, `aimoff`, `combattrace`.
+- Computer use: the game that has focus keeps the mouse. Escape (pause) in that
+  window frees it; then pick a window from the taskbar previews.
