@@ -26,6 +26,22 @@ local function log(s)
     end
 end
 
+-- A game update that renames a Blueprint makes RegisterHook fail, and most
+-- callers pcall it, so the breakage was silent. Log each failing path once
+-- ("HOOKFAIL"; some hooks retry later and succeed, so check for a later OK).
+do
+    local rawRegisterHook, failed = RegisterHook, {}
+    RegisterHook = function(path, ...)
+        local ok, a, b = pcall(rawRegisterHook, path, ...)
+        if ok then return a, b end
+        if not failed[path] then
+            failed[path] = true
+            log("HOOKFAIL " .. tostring(path))
+        end
+        error(a, 0)
+    end
+end
+
 local ROLE = { [0]="None", [1]="SimulatedProxy", [2]="AutonomousProxy", [3]="Authority" }
 
 local function safe(fn, fallback)
@@ -3047,6 +3063,40 @@ local function clothingSync()
     end
     if run then clothingResend("player joined") end
 end
+-- Joiners lost clothing they put on: the server's MC_AttachClothing(slot, mesh)
+-- arrives, then the joiner's own copy of the equip code runs a second
+-- MC_AttachClothing(slot, nil) locally and empties the slot (host and other
+-- players still see it). When a clothing slot is emptied while the pawn's
+-- replicated "...Equipped?" flag still says it's worn, put the last mesh back.
+-- Checked again after 600 ms, so a real unequip (flag goes false) stays empty.
+CS.FLAG = { Clothing_Torso = "ClothingTorsoEquipped?", Clothing_Legs = "ClothingLegsEquipped?",
+            Clothing_Feet = "ClothingFeetEquipped?", Clothing_Gloves = "ClothingGlovesEquipped?",
+            Clothing_Armor = "BodyArmorEquipped?" }
+CS.last = {}
+CS.keepClothing = function(ctx, comp, mesh)
+    if dnIsHost() then return end
+    local p = safe(function() return ctx:get() end, nil)
+    local c = safe(function() return comp:get() end, nil)
+    if not (dnValid(p) and dnValid(c)) then return end
+    local slot = safe(function() return c:GetFName():ToString() end, "")
+    local flag = CS.FLAG[slot]
+    if not flag then return end
+    local key = ("%X.%s"):format(safe(function() return p:GetAddress() end, 0), slot)
+    local m = safe(function() return mesh:get() end, nil)
+    if dnValid(m) then CS.last[key] = m; return end
+    local keep = CS.last[key]
+    if not dnValid(keep) then return end
+    gameDelay(600, function()
+        if not (dnValid(p) and dnValid(c) and dnValid(keep)) then return end
+        if safe(function() return p[flag] end, false) ~= true then CS.last[key] = nil; return end
+        local cur = safe(function() return c:GetSkeletalMeshAsset() end, nil)
+        if dnValid(cur) then return end
+        local ok = pcall(function() c:SetSkeletalMeshAsset(keep) end)
+        if not ok then ok = pcall(function() c:SetSkeletalMesh(keep, false) end) end
+        log(("CS: kept %s on %s (the joiner's own equip code had emptied it) -> %s"):format(
+            safe(function() return keep:GetFName():ToString() end, "?"), slot, tostring(ok)))
+    end)
+end
 -- client side: what clothing calls arrive, and what each slot ends up holding
 local function csClientWatch()
     if CS.hooked then return end
@@ -3056,6 +3106,7 @@ local function csClientWatch()
     CS.rx = 0
     pcall(function()
         RegisterHook("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:MC_AttachClothing", function(ctx, comp, mesh)
+            pcall(CS.keepClothing, ctx, comp, mesh)
             CS.rx = CS.rx + 1
             if CS.rx <= 60 then
                 local c = safe(function() return comp:get() end, nil)
@@ -4834,9 +4885,15 @@ end
 local PJ_STATS = {
     { "MedicalComponent", "Health" }, { "Hunger&ThirstComponent", "CurrentHunger" },
     { "Hunger&ThirstComponent", "CurrentThirst" }, { "StaminaComponent", "CurrentStamina" },
-    { "LevellingComponent", "CurrentLevel" }, { "LevellingComponent", "CurrentXP" },
+    { "LevellingComponent", "CurrentLevel" }, { "LevellingComponent", "CurrentXP" },   -- not on the character: skipped
     { "RadiationComponent", "CurrentRadiation" },
 }
+-- stat components on the character. LevellingComponent is on the controller
+-- and so isn't found here: the joiner's own client keeps its level/XP, and
+-- writing a saved level into the host's copy of its controller isn't safe.
+PJ.statOwner = function(p, comp)
+    return safe(function() return p[comp] end, nil)
+end
 PJ.itemCount = function(p)
     local jig = safe(function() return p.BP_JigMultiplayer end, nil)
     local mc = dnValid(jig) and safe(function() return jig.MainJigContainers end, nil)
@@ -4915,7 +4972,7 @@ PJ.save = function(p, id)
     local ok, why = PJ.saveSlot(p, "SDMP_" .. id)
     local m = { items = (PJ.itemCount(p)), saved = os.time(), slot = "SDMP_" .. id }
     for _, sdef in ipairs(PJ_STATS) do
-        local v = safe(function() return p[sdef[1]][sdef[2]] end, nil)
+        local v = safe(function() return PJ.statOwner(p, sdef[1])[sdef[2]] end, nil)
         if type(v) == "number" then m[sdef[1] .. "_" .. sdef[2]] = v end
     end
     if ok then pjWriteMeta(id, m) end
@@ -4928,7 +4985,9 @@ PJ.load = function(p, id)
     local ok, why = PJ.loadSlot(p, m.slot or ("SDMP_" .. id))
     for _, sdef in ipairs(PJ_STATS) do
         local v = tonumber(m[sdef[1] .. "_" .. sdef[2]])
-        if v then pcall(function() p[sdef[1]][sdef[2]] = v end) end
+        -- saves from before the 2026-11 update used the old component name
+        if not v and sdef[1] == "Hunger&ThirstComponent" then v = tonumber(m["HungerThirstComponent_" .. sdef[2]]) end
+        if v then pcall(function() PJ.statOwner(p, sdef[1])[sdef[2]] = v end) end
     end
     local h = tonumber(m.MedicalComponent_Health)
     if h and h > 0 then pcall(function() p:SendHealthToClient(h) end) end
@@ -5717,6 +5776,60 @@ do
                 (type(after) == "number" and after > (z.before or 0) + 5) and "PASS" or "FAIL"))
             fwrite("sdmp_done.txt", "1")
         end
+    end
+    -- Clothing test: the joiner picks up a jacket (worn straight away). PASS =
+    -- the host sees it on the joiner AND the joiner still sees it on itself a
+    -- few seconds later (its own equip code used to empty the slot again).
+    A.CL_ITEM = "/Game/Inventory/Items/Pickups/Equipment/Clothing/Torso/BP_BlackMilitaryJacketPickup.BP_BlackMilitaryJacketPickup_C"
+    A.torsoMesh = function(p)
+        local c = safe(function() return p.Clothing_Torso end, nil)
+        local m = dnValid(c) and safe(function() return c:GetSkeletalMeshAsset() end, nil)
+        return dnValid(m) and safe(function() return m:GetFName():ToString() end, "?") or "none"
+    end
+    A.clTick = function()
+        local z = A.ztest
+        z.t = z.t + 1
+        local cp = z.p
+        z.ph = z.ph or "wait"
+        if z.t == 2 then pcall(function() cp.bCanBeDamaged = false end) end
+        local pid = PJ.idOf(cp)
+        local loaded = not PJ.enabled or not pid or (PJ.st[pid] and PJ.st[pid].ready)
+        if z.ph == "wait" and z.t >= 12 and (loaded or z.t >= 60) then
+            z.m0 = A.torsoMesh(cp)
+            A.GIVE_CLS = A.CL_ITEM
+            local a = A.pkSpawn(cp, 0, 90, true)
+            alog(("CL: jacket next to the joiner -> %s; joiner's torso on the host before: %s"):format(tostring(dnValid(a)), z.m0))
+            z.ph, z.tp = "given", z.t
+        elseif z.ph == "given" and z.t == z.tp + 2 then
+            fwrite("sdmp_phase.txt", "cloth1")
+        elseif z.ph == "given" and z.t == z.tp + 14 then
+            local m = A.torsoMesh(cp)
+            alog(("CL RESULT host sees the joiner's jacket: torso %s -> %s -> %s"):format(z.m0, m,
+                m ~= "none" and "PASS" or "FAIL"))
+            z.ph, z.tp = "end", z.t
+        elseif z.ph == "end" and z.t == z.tp + 6 then
+            alog("CL done")
+            fwrite("sdmp_done.txt", "1")
+        end
+    end
+    A.clClient = function()
+        if A.clc1 or not (fread("sdmp_phase.txt") or ""):find("cloth1") then return end
+        A.clc1 = true
+        local me = myPawn()
+        local m0 = A.torsoMesh(me)
+        local list = A.pkNear(me:K2_GetActorLocation(), 400)
+        local tag = { TagName = FName("Jig.InteractOptions.Option1") }
+        for i, a in ipairs(list) do
+            gameDelay(i * 700, function()
+                local ok = pcall(function() a:OnExecuteInteract(me, tag) end)
+                alog(("CL(client): pick up %s -> %s"):format(className(a), tostring(ok)))
+            end)
+        end
+        gameDelay(#list * 700 + 5000, function()
+            local m = A.torsoMesh(me)
+            alog(("CL RESULT(client) I still wear the jacket: torso %s -> %s -> %s"):format(m0, m,
+                m ~= "none" and "PASS" or "FAIL"))
+        end)
     end
     A.wellClient = function()
         if A.wc1 or not (fread("sdmp_phase.txt") or ""):find("well1") then return end
@@ -6768,7 +6881,7 @@ do
         local src = fread("sdmp_lua.txt")
         if not src or src == "" then alog("lua: sdmp_lua.txt is empty"); return end
         local env = setmetatable({ A = A, CS = CS, BD = BD, PR = PR, PJ = PJ, alog = alog, safe = safe, dnValid = dnValid,
-            className = className, myPawn = myPawn, gameDelay = gameDelay, bdGuid = bdGuid, bdPath = bdPath }, { __index = _G })
+            className = className, myPawn = myPawn, gameDelay = gameDelay, gameLoop = gameLoop, bdGuid = bdGuid, bdPath = bdPath }, { __index = _G })
         local fn, err = load(src, "sdmp_lua", "t", env)
         if not fn then alog("lua: compile error " .. tostring(err)); return end
         local ok, res = pcall(fn)
@@ -6895,10 +7008,7 @@ do
         pcall(RegisterHook, "/Script/Engine.GameplayStatics:ApplyDamage", function(ctx, damaged, dmg, inst, causer) pcall(dmgLog, "ApplyDamage", damaged, dmg, causer, inst) end)
         pcall(RegisterHook, "/Script/Engine.GameplayStatics:ApplyPointDamage", function(ctx, damaged, dmg, dir, hit, inst, causer) pcall(dmgLog, "ApplyPointDamage", damaged, dmg, causer, inst) end)
         pcall(RegisterHook, "/Script/Engine.GameplayStatics:ApplyRadialDamage", function(ctx) alog("CBDMG " .. tag .. " ApplyRadialDamage") end)
-        -- XP: who gets it
-        for _, f in ipairs({ "/Game/AI/Zombies/BP_MasterZombie.BP_MasterZombie_C:Event_XP" }) do
-            pcall(RegisterHook, f, function(ctx) alog("CBXP " .. tag .. " zombie Event_XP") end)
-        end
+        -- (zombie Event_XP is gone since the 2026-11 update; XP shows in the CB RESULT line)
         alog(("CB %s: hooked %d rpcs + damage"):format(tag, n))
     end
     A.zHealth = function(zb)
@@ -6909,6 +7019,7 @@ do
     end
     A.xpOf = function(p)
         local lc = safe(function() return p.LevellingComponent end, nil)
+        if not dnValid(lc) then lc = safe(function() return p.Controller.LevellingComponent end, nil) end
         return dnValid(lc) and (tonumber(safe(function() return lc.CurrentXP end, -1)) or -1) or -1,
                dnValid(lc) and (tonumber(safe(function() return lc.CurrentLevel end, -1)) or -1) or -1
     end
@@ -7799,7 +7910,7 @@ do
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
-                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills") and not A.ztest then
+                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth") and not A.ztest then
                         A.ztest = { p = p, t = 0 }
                     elseif not A.play then
                         pcall(function() p.bCanBeDamaged = false end)
@@ -7883,7 +7994,7 @@ do
                 fwrite("sdmp_phase.txt", "ok:" .. r .. ":" .. t .. ":" .. ak .. ":" .. hn)
                 alog(("phase: replicate movement %s, server corrections %s"):format(r, t == "on" and "off" or "on"))
             end
-            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or A.zTick)() end
+            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or A.zTick)() end
             A.serveT = (A.serveT or 0) + 1
             if A.test == "steam" then
                 if A.serveT == 5 then pcall(A.steamProbe3) end
@@ -8000,7 +8111,7 @@ do
                 A.step, A.t = "playing", 0
                 return
             end
-            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" then
+            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" then
                 -- no client-side god: we want the damage to land
                 alog("zombie test: standing still, host drives it")
                 A.step, A.t = "zwait", 0
@@ -8162,6 +8273,7 @@ do
             if A.t == 20 or A.t == 40 then pcall(CS.dumpSlots, "client t=" .. A.t) end
             if A.test == "door" then pcall(A.doorClient) end
             if A.test == "well" then pcall(A.wellClient) end
+            if A.test == "cloth" then pcall(A.clClient) end
             if A.test == "loot" then pcall(A.lootClient) end
             if A.test == "build" then pcall(A.buildClient) end
             if A.test == "pick" then pcall(A.pkClient) end

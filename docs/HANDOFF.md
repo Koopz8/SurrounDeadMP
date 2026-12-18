@@ -724,3 +724,36 @@ FindAllOf, skip the Default__), and Jig's `LoadJigComponent` reads FROM it.
   left it with nothing to drop.
 - Suite 10/10 PASS on 0.1.1-beta. Combat and crafting still need the hand
   playtest in `docs/PLAYTEST-beta.md`.
+
+## Clothes, combat probing, hook failure log (2026-12-18, later)
+
+- **Joiners lost clothing they put on.** The server's
+  `MC_AttachClothing(slot, mesh)` reaches the joiner, then the joiner's own
+  copy of the equip code runs a second `MC_AttachClothing(slot, nil)` locally
+  and empties the slot. Host and others still saw it; the joiner saw itself
+  undressed (also for clothes loaded from its save). Fix `CS.keepClothing`
+  (client, in the MC_AttachClothing hook): when a Clothing_* slot is emptied
+  while the pawn's replicated `Clothing*Equipped?` / `BodyArmorEquipped?` flag
+  is still true 600 ms later, put the last mesh back. `CS: kept ...` lines.
+  New test `cloth` (in the suite): joiner picks up a jacket; both sides check.
+- **HOOKFAIL**: `RegisterHook` is wrapped to log each failing path once. After
+  a game update, grep `HOOKFAIL` first. Door classes fail once on the first
+  try (not loaded yet) and succeed on the retry - expected.
+- Joiner save meta: hunger/thirst were not saved since the rename (now
+  `Hunger&ThirstComponent_*` keys; old `HungerThirstComponent_*` keys still
+  load). `LevellingComponent` is on the controller, not the pawn, so level/XP
+  were never in that meta; left that way on purpose (the joiner's client owns
+  its XP).
+- Zombie `Event_XP` no longer exists (hook removed from the combat trace).
+- **Combat, scripted:** Enhanced Input injection works on the joiner
+  (`InjectInputVectorForAction`; IA_Jump jumps). Combat actions live in
+  `/Game/Input/Combat/` (IA_Aim, IA_PrimaryAction, IA_Shove...). Injecting
+  IA_Aim every frame fires Started+Completed each time, so the aim stance
+  flickers; `Event_MeleeAim()` gives a steady stance (`InMeleeStance? = true`),
+  but IA_PrimaryAction and `Event_Fire()` then still start no swing (no
+  Svr_Montage). Melee damage is done in the weapon (`BP_MeleePickup_C`
+  `Jig_OnMontageNotify -> MeleeTrace -> HitBody`), so it needs the real attack
+  montage. Still a hand check. Joiner weapons: give them by spawning the pickup
+  next to the joiner and having the JOINER pick it up; picking up for it on
+  the host (`OnServerExecuteInteract`) doesn't add anything.
+- `lua` file command env now has `gameLoop`.

@@ -44,6 +44,15 @@ the item is in the joiner's inventory. If the crafting tab ignores clicks on
 the joiner, note that: it was seen over remote control before and is
 unknown for real players.
 
+## 3. Clothes look right (quick visual)
+
+The automated `cloth` test checks the meshes; this is the eyeball check.
+In any `-Stay` run, on the joiner: pick up and wear a jacket, pants and
+boots, then take one off.
+
+Pass if: both windows show the joiner wearing them (no bare skin poking
+through, nothing doubled), and after taking one off it's gone on both.
+
 ## Report back
 
 For each: pass / fail, and anything odd you saw. The logs stay in
