@@ -1005,4 +1005,20 @@ Not replicated: sleeping bag, generators, tool lockers, locked doors (DR).
 - Crafting stations already reach the host. Radio and sleeping bag are local
   (music; sleep shows `SleepingUI`, `BedComponent.GoToBed/SetSpawnPoint`; time
   of day follows the host anyway).
+- **Lockpick safes / tool lockers (0.1.6).** The joiner's lockpick game
+  (`LockpickUI_C`) and F-hold run on its own copy and end in `OpenContainer`
+  there: no loot (no authority) and the host never heard of it. Client hook
+  on `OpenContainer` (BP_MASTER_PicklockContainer_C,
+  BP_MASTER_ToolRequiredContainer_C) sends BD.OPEN; the host sets
+  `CurrentActor` = joiner and runs `OpenContainer()` with `PK.forceI` -> the
+  server fills it and the contents land in the joiner's open loot window
+  (seen: 2 items + "[E] Loot All"); the host's screen stays clear. The host
+  doesn't re-check the tool/lockpick: the joiner's own copy did.
+- **Cloth flake fixed (0.1.6).** The "player joined" clothing resend queued a
+  snapshot of each slot and drained it over the next second; a joiner who put
+  on a jacket in between was sent back the old mesh. `clothingDrain` now reads
+  the slot's mesh at send time. cloth 3/3 after.
+- Suite on 0.1.6: 11/12 first run; `downed` failed once because a zombie
+  downed the joiner again right after the revive (test timing). Two reruns
+  passed.
 - Probe env now also has `PK` and `DN`.

@@ -93,7 +93,10 @@ Use two real copies (tools\playtest.bat without -sdmpplaytest, or two PCs).
    bounty should show for both players.
 5. Joiner with a gas can uses a power generator. The host should see it
    turn on too (and whatever it powers).
-6. The ice-cream truck trader drives around: check it's in the same place on
+6. Joiner picks a lockpick safe (needs lockpicks) and opens a tool locker
+   (needs the tool). The loot window should show items, and the host should
+   see the container as already searched.
+7. The ice-cream truck trader drives around: check it's in the same place on
    both screens (it wasn't in one test).
 
 ## Report back

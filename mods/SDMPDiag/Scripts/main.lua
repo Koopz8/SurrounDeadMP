@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.5-beta"
+local SDMP_VERSION = "0.1.6-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -3130,7 +3130,12 @@ local function clothingDrain()
             table.remove(CS.queue, i)
             if dnValid(it.p) and dnValid(it.c) then
                 perPawn[k] = (perPawn[k] or 0) + 1
-                local ok, err = pcall(function() it.p:MC_AttachClothing(it.c, it.mesh, {}, true, FName("None"), false) end)
+                -- send what the slot holds NOW: a player who changed clothes
+                -- between queueing and sending (e.g. right as someone joins)
+                -- would otherwise be put back in the old piece (cloth flake)
+                local mesh = safe(function() return it.c:GetSkeletalMeshAsset() end, nil) or safe(function() return it.c.SkeletalMesh end, nil)
+                if mesh ~= nil and not dnValid(mesh) then mesh = nil end
+                local ok, err = pcall(function() it.p:MC_AttachClothing(it.c, mesh, {}, true, FName("None"), false) end)
                 if not ok and not CS.err then CS.err = true; log("CS: MC_AttachClothing failed: " .. tostring(err)) end
             end
         end
@@ -4474,6 +4479,7 @@ BD.receive = function(jig, payload)
     -- from inside it came back empty)
     if u.A == BD.PICK then gameDelay(50, function() pcall(BD.pickedUp, who, u) end); return end
     if u.A == BD.DLG then gameDelay(50, function() pcall(BD.NPC.rx, who, u) end); return end
+    if u.A == BD.OPEN then gameDelay(50, function() pcall(BD.NPC.openRx, who, u) end); return end
     if u.A == BD.PK_SKILL or u.A == BD.PK_TREE then
         local ok, err = pcall(PK.rx, who, u)
         if not ok then log("PK: " .. tostring(err):sub(1, 150)) end
@@ -4889,6 +4895,60 @@ do
             end
         end
     end
+    -- Lockpick safes and tool lockers. The joiner's lockpick game / F-hold
+    -- runs on its own copy and ends in OpenContainer there, which can't make
+    -- loot (no authority) and never tells the host: the safe stayed full and
+    -- locked on the host, empty on the joiner. The joiner now sends BD.OPEN
+    -- (class hash + spot); the host runs the container's OpenContainer with
+    -- GetPlayerController(0) pointed at the joiner, which fills it on the
+    -- server and sends the contents to the joiner's open loot window.
+    BD.OPEN = 0x53444F50
+    NPC.OPEN = { "/Game/Inventory/Containers/PicklockContainer/BP_MASTER_PicklockContainer.BP_MASTER_PicklockContainer_C",
+                 "/Game/Inventory/Containers/ToolRequiredContainer/BP_MASTER_ToolRequiredContainer.BP_MASTER_ToolRequiredContainer_C" }
+    NPC.openHook = function()
+        if dnIsHost() or not worldSettled() then return end
+        NPC.hO, NPC.tO = NPC.hO or {}, NPC.tO or {}
+        for _, c in ipairs(NPC.OPEN) do
+            if not NPC.hO[c] and (NPC.tO[c] or 0) < 30 and dnValid(StaticFindObject(c)) then
+                NPC.tO[c] = (NPC.tO[c] or 0) + 1
+                NPC.hO[c] = pcall(RegisterHook, c .. ":OpenContainer", function(ctx)
+                    local ok, err = pcall(function()
+                        local a = ctx:get()
+                        if not dnValid(a) then return end
+                        local now = os.clock()
+                        NPC.openT = NPC.openT or {}
+                        local k = a:GetAddress()
+                        if now - (NPC.openT[k] or -10) < 2 then return end
+                        NPC.openT[k] = now
+                        local ok2 = BD.vehSend(BD.OPEN, a)
+                        log(("NPC: opened %s - asked the host to fill it -> %s"):format(className(a), tostring(ok2)))
+                    end)
+                    if not ok then log("NPC: open " .. tostring(err):sub(1, 120)) end
+                end)
+                if NPC.hO[c] or NPC.tO[c] == 1 then log(("NPC: open hook on %s -> %s"):format(c:match("%.([%w_]+)$"), tostring(NPC.hO[c]))) end
+            end
+        end
+    end
+    NPC.openRx = function(who, u)
+        local best, bd = nil, 400 * 400
+        for _, cn in ipairs({ "BP_MASTER_PicklockContainer_C", "BP_MASTER_ToolRequiredContainer_C" }) do
+            for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+                if dnValid(a) and bdHash(className(a)) == u.B then
+                    local l = safe(function() return a:K2_GetActorLocation() end, nil)
+                    local d = l and ((l.X - u.C)^2 + (l.Y - u.D)^2) or 1e18
+                    if d < bd then best, bd = a, d end
+                end
+            end
+        end
+        if not best then log("NPC: a joiner opened a container I can't find"); return end
+        local e = PK.idx and PK.idx[who:GetAddress()]
+        if zaHas(best, "CurrentActor") then pcall(function() best.CurrentActor = who end) end
+        PK.forceI = e and e.i or nil
+        local ok, err = pcall(function() best:OpenContainer() end)
+        PK.forceI = nil
+        log(("NPC: opened %s for a joiner -> %s %s (looted=%s)"):format(className(best), tostring(ok), tostring(err or ""),
+            tostring(safe(function() return best.ContainerLooted end, "?"))))
+    end
     -- joiner: F on an NPC with a dialogue
     NPC.onInteract = function(npc, who)
         if not (dnValid(npc) and dnValid(who)) then return end
@@ -5226,7 +5286,7 @@ PK.rx = function(who, u)
         if #ch > 0 then log("PERK: joiner's skill tree on the host: " .. table.concat(ch, " ")) end
     end
 end
-gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook) end)
+gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook); pcall(BD.NPC.openHook) end)
 gameLoop(3000, function() pcall(PK.send) end)
 
 -- Crafting trace (cheap, crafting is rare): the Jig inventory already does
