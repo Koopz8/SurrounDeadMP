@@ -868,3 +868,45 @@ see the joiner's jacket. The joiner equipped it in the same second as the
 host's 15 s "player joined" clothing resend. A rerun passed. This race is
 probably real (equipping exactly when the resend goes out); a fix would be to
 skip the resend for a slot whose mesh changed in the last couple of seconds.
+
+## Tutorial together, joiners follow map changes (2026-12-18)
+
+The tutorial is its own map, TutorialWorld. The main menu's Tutorial button
+opens it, and leaving through the pause menu (`PauseScreen_C:ReturnToMenu`)
+or the end spot (`BP_EnterTeleporterAreaTutorial_C`) goes back to
+PersistentLevel and its menu. The game opens these maps with a plain
+OpenLevel, which stops the listen server and drops joiners.
+
+The tutorial itself is level-placed `TutorialArrow_C` signs. They don't
+replicate (each machine has its own copy) and are triggered by overlaps, so
+they work for both players.
+
+- **Host (`A.hostMapWatch`, play mode only).** If the world changes during
+  continue, ingame or serving and the new world has no NetDriver, the host
+  opens the same map again with `?listen` and runs the hosting steps again.
+  `hostListen(map)` now takes a map name.
+- **Joiner, in the playing step.** If `World.NetDriver.ServerConnection` is
+  gone for 5 s, the joiner shows "The host changed maps - rejoining...", hops
+  through Entry and connects again. On a rejoin the connect step allows 8 min,
+  so the host has time to sit in the menu.
+
+Verified with two copies:
+1. Menu.
+2. A plain OpenLevel of TutorialWorld (what the button does); the host
+   re-listened.
+3. The joiner joined the tutorial.
+4. A plain OpenLevel of PersistentLevel; the joiner rejoined by itself.
+5. The host pressed Continue; the joiner got its pawn next to the host in the
+   valley.
+
+New Game from the menu is still untested: if it changes maps, the same watch
+covers it.
+
+Teleporting the host straight into the tutorial's end zone with
+`K2_SetActorLocation` killed it (dead pawn, black screen). Don't use that to
+test the exit.
+
+- **Dev flag.** `-sdmpdev` allows `sdmp_lua.txt` probes in a real co-op
+  session (`-sdmpplay=host|join:IP`), not only in `-sdmpauto` test runs.
+- **Calling a BndEvt__ button event from Lua crashes** (writing 0xffffffff).
+  Use real functions such as ReturnToMenu, or OpenLevel.

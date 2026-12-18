@@ -57,13 +57,28 @@ through, nothing doubled), and after taking one off it's gone on both.
 
 In a `-Stay` run (or `test quest -Stay`, which starts a bounty for you):
 
-- Open the journal on both players. Pass if the bounty shows for both, and
-  the compass/map marker shows for both.
+- Pass if the "Quest started" popup and the quest tracker show on both
+  screens, and the compass/map marker shows for both. Open the journal (J) on
+  both players.
 - Let the joiner finish it (for a classified container: the joiner loots
   it). Pass if it completes for both.
 - On the joiner, walk to the settlement officer and press E. Pass if the
   dialogue opens and you can pick options. (Quests from dialogue stay
   personal for now.)
+
+## 5. Tutorial together, then the valley
+
+Use two real copies (tools\playtest.bat without -sdmpplaytest, or two PCs).
+
+- Host: F7 in the main menu, then press the Tutorial button. The host's game
+  loads the tutorial twice; the second load is co-op reopening it so others
+  can join. Joiner: F8. Pass if both are in the tutorial and both see the
+  floating tutorial signs.
+- Walk the tutorial together: the knife, the zombies, the radiation mask, the
+  bunker note. Note anything that only works for the host.
+- Host: leave through the pause menu (Main Menu) or the end-of-tutorial spot.
+  Pass if the joiner sees "The host changed maps - rejoining..." and is back
+  in the host's game once the host presses Continue or New Game.
 
 ## Report back
 

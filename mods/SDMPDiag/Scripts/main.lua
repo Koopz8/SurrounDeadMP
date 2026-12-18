@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.1-beta"
+local SDMP_VERSION = "0.1.2-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -320,15 +320,16 @@ end
 -- Travel via GameplayStatics rather than the console. OpenLevel is a real
 -- UFunction that takes an options string, so if `open ?listen` is being
 -- swallowed somewhere this path sidesteps it.
-local function hostListen()
+local function hostListen(map)
+    map = map or "PersistentLevel"
     local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     if not gs or not gs:IsValid() then log("HOST: no GameplayStatics"); return end
     local world = UEHelpers.GetWorld()
     if not world or not world:IsValid() then log("HOST: no world"); return end
 
-    log("HOST: OpenLevel(PersistentLevel, absolute=true, options='listen')")
+    log("HOST: OpenLevel(" .. map .. ", absolute=true, options='listen')")
     local ok, err = pcall(function()
-        gs:OpenLevel(world, FName("PersistentLevel"), true, "listen")
+        gs:OpenLevel(world, FName(map), true, "listen")
     end)
     if not ok then log("HOST: OpenLevel failed -- " .. tostring(err)) end
 end
@@ -7188,7 +7189,7 @@ do
     -- The chunk gets A, CS, BD, PR, PJ, alog, safe, dnValid, className,
     -- myPawn, gameDelay, bdGuid, bdPath through its environment.
     A.cmdLua = function()
-        if not A.auto then alog("lua: only in test runs"); return end
+        if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end
         local src = fread("sdmp_lua.txt")
         if not src or src == "" then alog("lua: sdmp_lua.txt is empty"); return end
         local env = setmetatable({ A = A, CS = CS, BD = BD, PR = PR, PJ = PJ, alog = alog, safe = safe, dnValid = dnValid,
@@ -8035,8 +8036,36 @@ do
         return A.lastSpot, A.lastRot or { Pitch = 0, Yaw = 0, Roll = 0 }
     end
     -- ---------------------------------------------------------------- host
+    -- The game changes maps itself with a plain OpenLevel (the Tutorial button,
+    -- leaving the tutorial for the main menu). That drops the listen server and
+    -- every joiner. In a real co-op session, open the same map again with
+    -- ?listen and run the hosting steps again; joiners rejoin on their own.
+    A.hostMapWatch = function()
+        if not (A.play and A.role == "host") then return end
+        if A.step ~= "serving" and A.step ~= "continue" and A.step ~= "ingame" then return end
+        local w = UEHelpers.GetWorld()
+        if not dnValid(w) then return end
+        local wa = safe(function() return w:GetAddress() end, nil)
+        if wa == A.hostWorld then return end
+        local name = safe(function() return w:GetFName():ToString() end, "")
+        if name == "" or name == "Entry" then return end
+        A.mapT = (A.mapT or 0) + 1
+        if A.mapT < 3 then return end   -- let the new map finish coming up
+        A.mapT = 0
+        A.hostWorld = wa
+        local nd = safe(function() return w.NetDriver end, nil)
+        if dnValid(nd) then alog("map is now " .. name .. ", still listening"); return end
+        alog("the game opened " .. name .. " without listening - opening it again for co-op")
+        if not A.useSteam then pcall(setIpDriver) end
+        A.worldAddr = worldAddr()
+        A.dpSet, A.waitMenu, A.lt, A.relisten = false, 0, 0, 0
+        A.hostListenMap = name
+        hostListen(name)
+        A.step, A.t = "listening", 0
+    end
     local function hostTick()
         pcall(A.hostSpot)
+        pcall(A.hostMapWatch)
         if A.step == "init" then
             if not A.play or A.pt then
                 fwrite("sdmp_ready.txt", "0"); fwrite("sdmp_done.txt", "0"); fwrite("sdmp_phase.txt", "0"); fwrite("sdmp_htrace.txt", "0")
@@ -8090,7 +8119,7 @@ do
                 if not A.useSteam then ExecuteInGameThread(setIpDriver) end
                 A.worldAddr = worldAddr()
                 A.waitMenu, A.lt = 0, 0
-                ExecuteInGameThread(hostListen)
+                ExecuteInGameThread(function() hostListen(A.hostListenMap) end)
                 A.step, A.t, A.ct = "listening", 0, 0
                 return
             end
@@ -8396,8 +8425,8 @@ do
                 console("open " .. addr)
             end
             A.t = A.t + 1
-            if A.t > 120 then
-                alog("FAIL: never got a pawn after 2 min"); A.step = "dead"
+            if A.t > (A.rejoin and 480 or 120) then
+                alog("FAIL: never got a pawn after " .. (A.rejoin and "8" or "2") .. " min"); A.step = "dead"
                 if A.play then pcall(dnNotify, "Couldn't join - check the IP and that the host's UDP port 7777 is open", UEHelpers.GetPlayerController()) end
             end
         elseif A.step == "joined" then
@@ -8562,6 +8591,20 @@ do
                 if A.lost == 15 then alog("no pawn for 15s - disconnected?") end
             else
                 A.lost = 0
+            end
+            -- the host changed maps (tutorial, back to the menu, new game) and
+            -- we were dropped: go through Entry and join again
+            local w = UEHelpers.GetWorld()
+            local nd = dnValid(w) and safe(function() return w.NetDriver end, nil)
+            local connected = dnValid(nd) and safe(function() return nd.ServerConnection end, nil)
+            if dnValid(connected) then A.off = 0 else A.off = (A.off or 0) + 1 end
+            if A.off >= 5 then
+                A.off, A.lost = 0, 0
+                alog("lost the host - rejoining")
+                pcall(dnNotify, "The host changed maps - rejoining...", myPawn() or UEHelpers.GetPlayerController())
+                A.rejoin = true
+                console("open /Engine/Maps/Entry")
+                A.step, A.t = "entry", 0
             end
         elseif A.step == "zwait" then
             A.t = A.t + 1
@@ -8751,6 +8794,7 @@ do
             pcall(function() local f = io.open(LOGF.path, "w"); if f then f:close() end end)
         end
         A.auto = cl:find("%-sdmpauto") ~= nil
+        A.dev = cl:find("%-sdmpdev") ~= nil   -- probes (sdmp_lua.txt) in a real co-op session
         if A.auto or A.role then LOGF.verbose = true end
         A.quit = cl:find("%-sdmpquit") ~= nil
         A.test = cl:match("%-sdmptest=(%a+)")
