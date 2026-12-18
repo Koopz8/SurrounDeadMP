@@ -969,3 +969,40 @@ crawl state, blendspace and feet height.
 
 Helpers defined above `local function dnValid` (line ~2700) can't call it,
 because it's a later local. Use `ZA.ok` in the ZA helpers.
+
+## Content audit as the joiner (2026-12-18, 0.1.5)
+
+Every interactive class on the map (host count): 19 `BP_TraderMaster_C`,
+~2900 `BP_LootContainer_C`, 74 lockpick containers, 13 tool lockers, 21
+`BP_LockedDoor_C`, 10 `BP_CraftingStation_C`, 1 power generator, 2 lab
+generators, 4 radios, 2 sleeping bags, 1 quest giver, 6 safe-zone triggers.
+Not replicated: sleeping bag, generators, tool lockers, locked doors (DR).
+
+- **Traders / quest givers (NPC module, in BD).** A joiner's F runs the NPC's
+  `OnExecuteInteract` on the joiner's copy, which starts the dialogue on the
+  joiner's own NarrativeComponent; dialogues only start on the server, so
+  nothing happened. Client hook on `OnExecuteInteract` (BP_TraderMaster_C,
+  BP_QuestGiver_C, BP_MasterTrader_C) sends BD.DLG (class hash + location)
+  through the Jig carrier; host runs `joinerComp:BeginDialogue(npc.Dialogue, {})`
+  (`{}` play params; nil crashed). Choices go up by Narrative's own
+  `ServerSelectDialogueOption`. "What are you selling?" makes the joiner's
+  copy call the trader's `OnExecuteInteractDialogue`, which forwards to the
+  host's `OnServerExecuteInteract(ByActor=joiner)`: the shop opened on BOTH
+  screens. While that runs on the host, `PK.forceI` points
+  GetPlayerController(0) at the joiner -> shop only on the joiner
+  (`BP_Inventory_C`, trader stock and currency visible).
+- A scripted F (`A.press("IA_Interact")`) reached the trader but not the
+  settlement officer (aim); calling `OnExecuteInteract` directly worked.
+- Officer intel costs 2500 cash (`Quest_Event_RandomBounty_C` on NPC node 1);
+  untested with cash.
+- `BP_ShakesConesTrader_C` (ice-cream truck) was in a different place on the
+  joiner than on the host in one session.
+- **Generators:** `BP_PowerGenerator_C` / `BP_LaboratoryGenerator_C` ran only
+  on the presser's machine (needs a gas can, `TurnedOn?`). The joiner's F is
+  now also sent with `SERVER_ForwardInteract(gen, tag, {})`; the host's
+  `OnServerExecuteInteract` runs with ByActor=joiner. The generator's look on
+  the joiner's copy is not synced.
+- Crafting stations already reach the host. Radio and sleeping bag are local
+  (music; sleep shows `SleepingUI`, `BedComponent.GoToBed/SetSpawnPoint`; time
+  of day follows the host anyway).
+- Probe env now also has `PK` and `DN`.

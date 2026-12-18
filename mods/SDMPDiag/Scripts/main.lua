@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.4-beta"
+local SDMP_VERSION = "0.1.5-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -4473,6 +4473,7 @@ BD.receive = function(jig, payload)
     -- handled a moment later, outside the network call (object searches made
     -- from inside it came back empty)
     if u.A == BD.PICK then gameDelay(50, function() pcall(BD.pickedUp, who, u) end); return end
+    if u.A == BD.DLG then gameDelay(50, function() pcall(BD.NPC.rx, who, u) end); return end
     if u.A == BD.PK_SKILL or u.A == BD.PK_TREE then
         local ok, err = pcall(PK.rx, who, u)
         if not ok then log("PK: " .. tostring(err):sub(1, 150)) end
@@ -4805,6 +4806,130 @@ BD.vehSend = function(code, v, b, c)
     local l = safe(function() return v:K2_GetActorLocation() end, nil) or { X = 0, Y = 0 }
     return bdForward(me, jig, { A = code, B = bdHash(className(v)), C = bdI32(l.X), D = bdI32(l.Y) })
 end
+-- Talking to traders and quest givers as a joiner. Pressing F runs the NPC's
+-- OnExecuteInteract on the joiner's own copy, which starts the dialogue on
+-- the joiner's NarrativeComponent - but dialogues only start on the server,
+-- so nothing happened. The joiner now tells the host (DLG carrier: class hash
+-- + where the NPC stands) and the host starts it with
+-- joinerComp:BeginDialogue(npc.Dialogue, {}) (the {} matters: nil play
+-- params crashed). Choices already go up by Narrative's own
+-- ServerSelectDialogueOption, and a trader's "what are you selling" then
+-- opens the shop through the trader's OnServerExecuteInteract(ByActor=joiner).
+-- That host-side call also opened the shop on the HOST's screen: while it
+-- runs, GetPlayerController(0) is pointed at the joiner (PK.forceI).
+do
+    local NPC = { hooked = {}, last = 0, sent = 0, got = 0,
+        CLS = { "/Game/Inventory/Traders/BP_TraderMaster.BP_TraderMaster_C",
+                "/Game/Quests/Blueprints/NPCs/BP_QuestGiver.BP_QuestGiver_C",
+                "/Game/AI/Humans/Trader/BP_MasterTrader.BP_MasterTrader_C" } }
+    BD.NPC = NPC
+    BD.DLG = 0x53444D44
+    NPC.names = function()
+        local t = {}
+        for _, c in ipairs(NPC.CLS) do t[#t + 1] = c:match("%.([%w_]+)$") end
+        return t
+    end
+    NPC.hook = function()
+        if not worldSettled() then return end
+        NPC.tries, NPC.hA, NPC.hB = NPC.tries or {}, NPC.hA or {}, NPC.hB or {}
+        for _, c in ipairs(NPC.CLS) do
+            if not (NPC.hA[c] and NPC.hB[c]) and (NPC.tries[c] or 0) < 30 and dnValid(StaticFindObject(c)) then
+                NPC.tries[c] = (NPC.tries[c] or 0) + 1
+                if not NPC.hA[c] then
+                    NPC.hA[c] = pcall(RegisterHook, c .. ":OnExecuteInteract", function(ctx, who)
+                        if dnIsHost() then return end
+                        local ok, err = pcall(NPC.onInteract, ctx:get(), safe(function() return who:get() end, nil))
+                        if not ok then log("NPC: " .. tostring(err):sub(1, 150)) end
+                    end)
+                end
+                if not NPC.hB[c] then
+                    NPC.hB[c] = pcall(RegisterHook, c .. ":OnServerExecuteInteract",
+                        function(ctx, opt, by)
+                            if not dnIsHost() then return end
+                            local p = safe(function() return by:get() end, nil)
+                            local e = dnValid(p) and PK.idx and PK.idx[p:GetAddress()]
+                            PK.forceI = (not NPC.noForce) and e and e.i or nil
+                            if e and NPC.trace then log("NPC: OnServerExecuteInteract by a joiner on " .. className(ctx:get())) end
+                        end,
+                        function() PK.forceI = nil end)
+                end
+                if (NPC.hA[c] and NPC.hB[c]) or NPC.tries[c] == 1 or NPC.tries[c] == 30 then
+                    log(("NPC: dialogue hooks on %s -> %s/%s"):format(c:match("%.([%w_]+)$"), tostring(NPC.hA[c]), tostring(NPC.hB[c])))
+                end
+            end
+        end
+    end
+    -- World objects that only run on the presser's machine (not replicated):
+    -- the power and laboratory generators. A joiner's F also goes to the host
+    -- through Jig's SERVER_ForwardInteract, like doors, so the host's world
+    -- (what the generator powers) changes too; the host checks/uses the
+    -- joiner's gas can on its side.
+    NPC.FWD = { "/Game/Blueprints/Other/Power/BP_PowerGenerator.BP_PowerGenerator_C",
+                "/Game/Blueprints/Laboratory/Blueprints/BP_LaboratoryGenerator.BP_LaboratoryGenerator_C" }
+    NPC.fwdHook = function()
+        if dnIsHost() or not worldSettled() then return end
+        NPC.hF, NPC.tF = NPC.hF or {}, NPC.tF or {}
+        for _, c in ipairs(NPC.FWD) do
+            if not NPC.hF[c] and (NPC.tF[c] or 0) < 30 and dnValid(StaticFindObject(c)) then
+                NPC.tF[c] = (NPC.tF[c] or 0) + 1
+                NPC.hF[c] = pcall(RegisterHook, c .. ":OnExecuteInteract", function(ctx, who, opt)
+                    local ok, err = pcall(function()
+                        local a = ctx:get()
+                        local pc = dnLocalPC()
+                        local me = pc and pc.Pawn
+                        local w = who:get()
+                        if not (dnValid(a) and dnValid(me) and dnValid(w)) or me:GetAddress() ~= w:GetAddress() then return end
+                        local tag = { TagName = FName(safe(function() return opt:get().TagName:ToString() end, nil) or "Jig.InteractOptions.Option1") }
+                        me.BP_JigMultiplayer:SERVER_ForwardInteract(a, tag, {})
+                        log("NPC: sent my " .. className(a) .. " use to the host")
+                    end)
+                    if not ok then log("NPC: forward " .. tostring(err):sub(1, 120)) end
+                end)
+                if NPC.hF[c] or NPC.tF[c] == 1 then log(("NPC: forward hook on %s -> %s"):format(c:match("%.([%w_]+)$"), tostring(NPC.hF[c]))) end
+            end
+        end
+    end
+    -- joiner: F on an NPC with a dialogue
+    NPC.onInteract = function(npc, who)
+        if not (dnValid(npc) and dnValid(who)) then return end
+        local pc0 = dnLocalPC()
+        local me = pc0 and safe(function() return pc0.Pawn end, nil)
+        if not dnValid(me) or me:GetAddress() ~= who:GetAddress() then return end
+        if not zaHas(npc, "Dialogue") then return end
+        local d = safe(function() return npc.Dialogue end, nil)
+        if not dnValid(d) then return end
+        local now = os.clock()
+        if now - NPC.last < 1.0 then return end
+        NPC.last = now
+        local pc = dnLocalPC()
+        if safe(function() return pc.NarrativeComponent:IsInDialogue() end, false) then return end
+        local ok = BD.vehSend(BD.DLG, npc)
+        NPC.sent = NPC.sent + 1
+        log(("NPC: asked the host to start my dialogue with %s -> %s"):format(className(npc), tostring(ok)))
+    end
+    -- host: start it for the joiner
+    NPC.rx = function(who, u)
+        local best, bd = nil, 600 * 600
+        for _, cn in ipairs(NPC.names()) do
+            for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+                if dnValid(a) and bdHash(className(a)) == u.B then
+                    local l = safe(function() return a:K2_GetActorLocation() end, nil)
+                    local d = l and ((l.X - u.C)^2 + (l.Y - u.D)^2) or 1e18
+                    if d < bd then best, bd = a, d end
+                end
+            end
+        end
+        if not best then log("NPC: a joiner talked to an NPC I can't find"); return end
+        local pc = safe(function() return who.Controller end, nil)
+        local comp = dnValid(pc) and safe(function() return pc.NarrativeComponent end, nil)
+        local d = zaHas(best, "Dialogue") and safe(function() return best.Dialogue end, nil)
+        if not (dnValid(comp) and dnValid(d)) then log("NPC: no dialogue or no NarrativeComponent for the joiner"); return end
+        if safe(function() return comp:IsInDialogue() end, false) then return end
+        local ok, r = pcall(function() return comp:BeginDialogue(d, {}) end)
+        NPC.got = NPC.got + 1
+        log(("NPC: started a joiner's dialogue with %s -> %s %s"):format(className(best), tostring(ok), tostring(r)))
+    end
+end
 BD.vehKeys = function()
     if dnIsHost() or not BD.vh.mine then return end
     local now = os.clock()
@@ -4935,6 +5060,7 @@ PK.hook = function()
     local ok1 = pcall(RegisterHook, "/Script/Engine.GameplayStatics:GetPlayerController", function(ctx, wc, index)
         if not PK.on then return end
         if index:get() ~= 0 then return end
+        if PK.forceI then index:set(PK.forceI); PK.redir = PK.redir + 1; return end
         local w = wc:get()
         if not w or not w:IsValid() then return end
         local i = PK.target(w)
@@ -5100,7 +5226,7 @@ PK.rx = function(who, u)
         if #ch > 0 then log("PERK: joiner's skill tree on the host: " .. table.concat(ch, " ")) end
     end
 end
-gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush) end)
+gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook) end)
 gameLoop(3000, function() pcall(PK.send) end)
 
 -- Crafting trace (cheap, crafting is rare): the Jig inventory already does
@@ -7409,7 +7535,7 @@ do
         if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end
         local src = fread("sdmp_lua.txt")
         if not src or src == "" then alog("lua: sdmp_lua.txt is empty"); return end
-        local env = setmetatable({ A = A, CS = CS, BD = BD, PR = PR, PJ = PJ, alog = alog, safe = safe, dnValid = dnValid,
+        local env = setmetatable({ A = A, CS = CS, BD = BD, PR = PR, PJ = PJ, PK = PK, DN = DN, alog = alog, safe = safe, dnValid = dnValid,
             className = className, myPawn = myPawn, gameDelay = gameDelay, gameLoop = gameLoop, bdGuid = bdGuid, bdPath = bdPath }, { __index = _G })
         local fn, err = load(src, "sdmp_lua", "t", env)
         if not fn then alog("lua: compile error " .. tostring(err)); return end

@@ -80,6 +80,22 @@ Use two real copies (tools\playtest.bat without -sdmpplaytest, or two PCs).
   Pass if the joiner sees "The host changed maps - rejoining..." and is back
   in the host's game once the host presses Continue or New Game.
 
+## 6. Traders, quest givers, generators (as the joiner)
+
+1. Joiner walks to a settlement trader (e.g. the supplies trader) and presses
+   F. The dialogue should open on the joiner's screen only.
+2. Pick "What are you selling?". The shop opens on the joiner's screen; the
+   host's screen stays as it was.
+3. Joiner buys one cheap item and sells one item. Check the joiner's money
+   and inventory change, and the item is still there after both players
+   rejoin.
+4. Joiner talks to the settlement officer (needs 2,500 cash for intel). The
+   bounty should show for both players.
+5. Joiner with a gas can uses a power generator. The host should see it
+   turn on too (and whatever it powers).
+6. The ice-cream truck trader drives around: check it's in the same place on
+   both screens (it wasn't in one test).
+
 ## Report back
 
 For each: pass / fail, and anything odd you saw. The logs stay in
