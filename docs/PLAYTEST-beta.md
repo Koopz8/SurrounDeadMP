@@ -53,6 +53,18 @@ boots, then take one off.
 Pass if: both windows show the joiner wearing them (no bare skin poking
 through, nothing doubled), and after taking one off it's gone on both.
 
+## 4. Shared quests and quest givers
+
+In a `-Stay` run (or `test quest -Stay`, which starts a bounty for you):
+
+- Open the journal on both players. Pass if the bounty shows for both, and
+  the compass/map marker shows for both.
+- Let the joiner finish it (for a classified container: the joiner loots
+  it). Pass if it completes for both.
+- On the joiner, walk to the settlement officer and press E. Pass if the
+  dialogue opens and you can pick options. (Quests from dialogue stay
+  personal for now.)
+
 ## Report back
 
 For each: pass / fail, and anything odd you saw. The logs stay in

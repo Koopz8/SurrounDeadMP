@@ -3108,6 +3108,154 @@ CS.keepClothing = function(ctx, comp, mesh)
             safe(function() return keep:GetFName():ToString() end, "?"), slot, tostring(ok)))
     end)
 end
+-- Shared quests (QP). Quests are the Narrative plugin: one NarrativeComponent
+-- per player controller, run on the host, synced to its owner. World quests
+-- (bounties / laptop events, BP_LaptopEventManager) begin on whatever
+-- NarrativeFunctionLibrary:GetNarrativeComponent returns - always the host's
+-- own component - so joiners never got them. Narrative has parties built in:
+-- while co-op is running the host adds a NarrativePartyComponent to the
+-- GameState with every player in it, and makes GetNarrativeComponent return
+-- the party for world-quest callers (bounty/laptop managers, quest areas) and
+-- the quest journal. Party quests replicate to every member. Overriding the
+-- lookup (instead of moving a quest afterwards) means the quest's start events
+-- (markers, loot spawners, AI) run once, not twice.
+-- Party quests are saved to sdmp_party_quests.txt (class + current state) and
+-- restarted from that state when the party is made again.
+do
+local QP = { t = 0, seen = {} }
+CS.QP = QP
+QP.PARTY_CLS = "/Script/Narrative.NarrativePartyComponent"
+QP.FILE = "sdmp_party_quests.txt"
+local function qpPath()
+    local src = debug.getinfo(1, "S").source or ""
+    return (src:match("^@(.*)[/\\]Scripts[/\\]main%.lua$") or "ue4ss/Mods/SDMPDiag") .. "\\" .. QP.FILE
+end
+-- callers whose quests belong to everyone; dialogue (traders, quest givers,
+-- the character's own interact) stays personal
+QP.forParty = function(cn)
+    if cn:find("Trader") or cn:find("Giver") or cn:find("Dialogue") or cn == "BP_PlayerCharacter_C" then return false end
+    return cn:find("Laptop") ~= nil or cn:find("Bounty") ~= nil or cn:find("Quest") ~= nil or cn:find("Journal") ~= nil
+end
+QP.partyQuests = function(party)
+    local out = {}
+    local l = safe(function() return party:GetInProgressQuests() end, nil) or {}
+    for i = 1, #l do
+        local q = safe(function() return l[i]:get() end, nil)
+        if dnValid(q) then
+            local path = safe(function() return q:GetClass():GetFullName():match("^%S+%s+(.+)$") end, nil)
+            local st = safe(function() return q.CurrentState.ID:ToString() end, "None")
+            if path then out[#out + 1] = { path = path, st = st } end
+        end
+    end
+    return out
+end
+QP.save = function()
+    if not dnValid(QP.party) then return end
+    local list = QP.partyQuests(QP.party)
+    local s = {}
+    for _, e in ipairs(list) do s[#s + 1] = e.path .. "|" .. e.st end
+    local txt = table.concat(s, "\n")
+    if txt == QP.lastSaved then return end
+    local f = io.open(qpPath(), "w")
+    if f then f:write(txt); f:close(); QP.lastSaved = txt end
+end
+QP.restore = function()
+    local f = io.open(qpPath(), "r"); if not f then return end
+    local txt = f:read("a") or ""; f:close()
+    QP.lastSaved = txt
+    for line in txt:gmatch("[^\r\n]+") do
+        local path, st = line:match("^(.-)|(.*)$")
+        if path then
+            local cls = StaticFindObject(path)
+            if not dnValid(cls) then
+                pcall(LoadAsset, path:match("^(.-)%.[^%.]+$") or path)
+                cls = StaticFindObject(path)
+            end
+            if dnValid(cls) and not safe(function() return QP.party:IsQuestStartedOrFinished(cls) end, false) then
+                local ok, q = pcall(function() return QP.party:BeginQuest(cls, FName(st ~= "" and st or "None")) end)
+                log(("QP: restored %s at %s -> %s"):format(path:match("([%w_]+)$") or path, st, tostring(ok and dnValid(q))))
+            end
+        end
+    end
+end
+QP.hook = function()
+    if QP.hooked then return end
+    QP.hooked = true
+    -- the caller is read in the pre hook; in the post hook the return value
+    -- is replaced (set on the last param and returned, as UE4SS versions differ)
+    local ok = pcall(RegisterHook, "/Script/Narrative.NarrativeFunctionLibrary:GetNarrativeComponent",
+        function(ctx, wc) QP.caller = safe(function() return className(wc:get()) end, "") end,
+        function(ctx, wc, rv)
+            local cn = QP.caller or ""
+            QP.caller = nil
+            local ok2, r = pcall(QP.pick, cn)
+            if ok2 and r then
+                if rv then pcall(function() rv:set(r) end) end
+                return r
+            end
+        end)
+    log("QP: GetNarrativeComponent hook -> " .. tostring(ok))
+end
+QP.pick = function(cn)
+    local party = QP.party
+    if not dnValid(party) then
+        -- joiner: the replicated party, for the journal only
+        if dnIsHost() then return end
+        if not cn:find("Journal") then return end
+        local me = QP.mine and dnValid(QP.mine) and QP.mine or nil
+        if not me then
+            for _, c in ipairs(FindAllOf("NarrativeComponent") or {}) do
+                local o = dnValid(c) and safe(function() return c:GetOwner() end, nil)
+                if dnValid(o) and className(o) == "BP_PlayerController_C" and safe(function() return o:IsLocalController() end, false) then me = c end
+            end
+            QP.mine = me
+        end
+        local p = me and safe(function() return me:GetParty() end, nil)
+        if dnValid(p) and #(safe(function() return p:GetInProgressQuests() end, nil) or {}) > 0 then return p end
+        return
+    end
+    if not QP.forParty(cn) then return end
+    if cn:find("Journal") and #(safe(function() return party:GetInProgressQuests() end, nil) or {}) == 0 then return end
+    if not QP.seen[cn] then QP.seen[cn] = true; log("QP: " .. cn .. " now uses the co-op party's quests") end
+    return party
+end
+QP.hostTick = function()
+    QP.t = QP.t + 1
+    if QP.t % 8 ~= 0 then return end   -- every 2 s
+    QP.hook()
+    if not dnCoop() then return end
+    if not dnValid(QP.party) then
+        local gs
+        for _, g in ipairs(safe(function() return FindAllOf("GameStateBase") end, nil) or {}) do if dnValid(g) then gs = g end end
+        local cls = StaticFindObject(QP.PARTY_CLS)
+        if not (dnValid(gs) and dnValid(cls)) then return end
+        local ok, pc = pcall(function()
+            return gs:AddComponentByClass(cls, false, { Translation = { X = 0, Y = 0, Z = 0 }, Rotation = { X = 0, Y = 0, Z = 0, W = 1 },
+                Scale3D = { X = 1, Y = 1, Z = 1 } }, false)
+        end)
+        if not (ok and dnValid(pc)) then
+            if not QP.err then QP.err = true; log("QP: couldn't make the party: " .. tostring(pc)) end
+            return
+        end
+        pcall(function() pc:SetIsReplicated(true) end)
+        QP.party = pc
+        log("QP: co-op party made on " .. className(gs))
+        QP.needRestore = true
+    end
+    local n = 0
+    for _, c in ipairs(safe(function() return FindAllOf("NarrativeComponent") end, nil) or {}) do
+        local o = dnValid(c) and safe(function() return c:GetOwner() end, nil)
+        if dnValid(o) and className(o) == "BP_PlayerController_C" and c:GetAddress() ~= QP.party:GetAddress()
+           and not dnValid(safe(function() return c:GetParty() end, nil)) then
+            local ok, r = pcall(function() return QP.party:AddPartyMember(c) end)
+            n = n + 1
+            log(("QP: %s player joined the party -> %s"):format(safe(function() return o:IsLocalController() end, false) and "host" or "remote", tostring(ok and r)))
+        end
+    end
+    if QP.needRestore and n > 0 then QP.needRestore = false; pcall(QP.restore) end
+    if QP.t % 40 == 0 then pcall(QP.save) end   -- every 10 s
+end
+end
 -- client side: what clothing calls arrive, and what each slot ends up holding
 local function csClientWatch()
     if CS.hooked then return end
@@ -3683,9 +3831,10 @@ gameLoop(250, function()
         -- (spawn-function hooks retired: they found Survival_SpawnPlayer, and running
         -- code from GI hooks during the Entry hop is a crash risk)
         if not worldSettled() then return end
-        if not dnIsHost() then pcall(dnGhostSweep); pcall(csClientWatch); pcall(gearVisualsSweep); pcall(joinerRespawnSweep); pcall(todClientTick) end
+        if not dnIsHost() then pcall(dnGhostSweep); pcall(csClientWatch); pcall(gearVisualsSweep); pcall(joinerRespawnSweep); pcall(todClientTick); pcall(CS.QP.hook) end
         if dnIsHost() then
             pcall(clothingSync)
+            pcall(CS.QP.hostTick)
             pcall(todHostTick)
             local ok, err = pcall(dnHostTick)
             if not ok then log("DN host error: " .. tostring(err)) end
@@ -5823,6 +5972,60 @@ do
             fwrite("sdmp_done.txt", "1")
         end
     end
+    -- Quest test: a bounty (world quest) starts while the joiner is in. PASS =
+    -- it lands in the co-op party (not the host's own list) and the joiner sees it.
+    A.qTick = function()
+        local z = A.ztest
+        z.t = z.t + 1
+        local cp = z.p
+        z.ph = z.ph or "wait"
+        if z.t == 2 then pcall(function() cp.bCanBeDamaged = false end) end
+        local QPm = CS.QP
+        if z.ph == "wait" and z.t >= 12 and dnValid(QPm.party) then
+            local mem = #(safe(function() return QPm.party:GetPartyMembers() end, nil) or {})
+            if mem >= 2 or z.t >= 60 then
+                local hostN
+                for _, c in ipairs(FindAllOf("NarrativeComponent") or {}) do
+                    local o = c:GetOwner()
+                    if className(o) == "BP_PlayerController_C" and o:IsLocalController() then hostN = c end
+                end
+                z.hostN = hostN
+                z.own0 = #(safe(function() return hostN:GetInProgressQuests() end, nil) or {})
+                z.party0 = #(safe(function() return QPm.party:GetInProgressQuests() end, nil) or {})
+                local b = FindFirstOf("BP_BountyQuestManager_C")
+                local ok = dnValid(b) and pcall(function() b:CallRandomEvent() end)
+                alog(("QT: party has %d members; started a random bounty -> %s (host own %d, party %d)"):format(mem, tostring(ok), z.own0, z.party0))
+                z.ph, z.tp = "begun", z.t
+            end
+        elseif z.ph == "begun" and z.t == z.tp + 4 then
+            local own = #(safe(function() return z.hostN:GetInProgressQuests() end, nil) or {})
+            local list = QPm.partyQuests(QPm.party)
+            local names = {}
+            for _, e in ipairs(list) do names[#names + 1] = (e.path:match("([%w_]+)$") or e.path) .. "@" .. e.st end
+            alog(("QT RESULT bounty went to the co-op party: party %d -> %d (%s), host's own %d -> %d -> %s"):format(z.party0, #list,
+                table.concat(names, ","), z.own0, own, (#list > z.party0 and own == z.own0) and "PASS" or "FAIL"))
+            pcall(QPm.save)
+            fwrite("sdmp_phase.txt", "quest1")
+            z.ph, z.tp = "end", z.t
+        elseif z.ph == "end" and z.t == z.tp + 10 then
+            alog("QT done")
+            fwrite("sdmp_done.txt", "1")
+        end
+    end
+    A.qClient = function()
+        if A.qc1 or not (fread("sdmp_phase.txt") or ""):find("quest1") then return end
+        A.qc1 = true
+        gameDelay(2000, function()
+            local me
+            for _, c in ipairs(FindAllOf("NarrativeComponent") or {}) do
+                local o = c:GetOwner()
+                if className(o) == "BP_PlayerController_C" and o:IsLocalController() then me = c end
+            end
+            local p = me and safe(function() return me:GetParty() end, nil)
+            local n = dnValid(p) and #(safe(function() return p:GetInProgressQuests() end, nil) or {}) or 0
+            alog(("QT RESULT(client) I see the co-op party's quests: party=%s quests=%d -> %s"):format(tostring(dnValid(p)), n, n > 0 and "PASS" or "FAIL"))
+        end)
+    end
     A.clClient = function()
         if A.clc1 or not (fread("sdmp_phase.txt") or ""):find("cloth1") then return end
         A.clc1 = true
@@ -7921,7 +8124,7 @@ do
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
-                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth") and not A.ztest then
+                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest") and not A.ztest then
                         A.ztest = { p = p, t = 0 }
                     elseif not A.play then
                         pcall(function() p.bCanBeDamaged = false end)
@@ -8005,7 +8208,7 @@ do
                 fwrite("sdmp_phase.txt", "ok:" .. r .. ":" .. t .. ":" .. ak .. ":" .. hn)
                 alog(("phase: replicate movement %s, server corrections %s"):format(r, t == "on" and "off" or "on"))
             end
-            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or A.zTick)() end
+            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or A.zTick)() end
             A.serveT = (A.serveT or 0) + 1
             if A.test == "steam" then
                 if A.serveT == 5 then pcall(A.steamProbe3) end
@@ -8122,7 +8325,7 @@ do
                 A.step, A.t = "playing", 0
                 return
             end
-            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" then
+            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" then
                 -- no client-side god: we want the damage to land
                 alog("zombie test: standing still, host drives it")
                 A.step, A.t = "zwait", 0
@@ -8285,6 +8488,7 @@ do
             if A.test == "door" then pcall(A.doorClient) end
             if A.test == "well" then pcall(A.wellClient) end
             if A.test == "cloth" then pcall(A.clClient) end
+            if A.test == "quest" then pcall(A.qClient) end
             if A.test == "loot" then pcall(A.lootClient) end
             if A.test == "build" then pcall(A.buildClient) end
             if A.test == "pick" then pcall(A.pkClient) end

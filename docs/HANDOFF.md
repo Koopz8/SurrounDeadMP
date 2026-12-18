@@ -765,3 +765,52 @@ FindAllOf, skip the Default__), and Jig's `LoadJigComponent` reads FROM it.
   layouts. Client copies also zero the new `AttackDamage`. Walking/running was
   fine on both sides (velocity + AnimBP `Speed` replicate). zombietest: 14 of 14
   host swings mirrored.
+
+## Quests / story research (2026-12-18)
+
+- Quests use the Narrative plugin (`/Script/Narrative`). Each
+  `BP_PlayerController_C` has a `NarrativeComponent`; it is server-run and
+  replicates to its owner: `joinerComp:BeginQuest(cls, None)` on the host made
+  the quest show up in the joiner's own list.
+- Bounties: `BP_BountyQuestManager_C` (full name says
+  `BP_LaptopEventManager_C_1`) `CallRandomEvent()` begins the quest on the
+  HOST's component only (`Quest_Bounty_ClassifiedContainer004_C`). So world
+  quests are host-only today.
+- Narrative has parties: `/Script/Narrative.NarrativePartyComponent`
+  (`AddPartyMember(NarrativeComponent)`, `GetPartyMembers`, leader...). Added
+  at runtime to `BP_SurroundeadGameState_C` with `AddComponentByClass` +
+  `SetIsReplicated(true)`, both players added, `party:BeginQuest(...)` -> both
+  players see it via `comp:GetParty():GetAllQuests()`. Not yet known: whether
+  the journal/markers UI shows party quests, and how party tasks progress.
+- Quest givers (`BP_QuestGiver_SettlementOfficer_C` < `BP_QuestGiver_C` <
+  `BP_MasterQuestObject_C`) are Jig MP interactables with a `Dialogue` class.
+  Scripted `OnExecuteInteract` from the joiner does nothing; needs a real E
+  press to check.
+- **Crashes, don't repeat:** `joinerComp:BeginDialogue(officer.Dialogue, None)`
+  from the host (access violation); reading every property of a quest
+  instance with reflection.
+- The `sdmp_lua` env has no `UEHelpers`; find the GameState with
+  `FindAllOf("GameStateBase")`.
+- **Shared quests (QP module, host).** While co-op runs the host adds a
+  `NarrativePartyComponent` to the GameState and puts every player's
+  NarrativeComponent in it. `NarrativeFunctionLibrary:GetNarrativeComponent`
+  is hooked: the pre hook records the caller's class, the post hook returns
+  the party (UE4SS: a value returned from the post hook replaces the return
+  value) for `QP.forParty` callers - names with Laptop/Bounty/Quest/Journal,
+  but not Trader/Giver/Dialogue/BP_PlayerCharacter_C. So bounties and laptop
+  events begin straight in the party (start events run once: no duplicate
+  markers/loot spawners), the host's journal shows party quests, and the
+  joiner's journal does too (client returns its replicated party when it has
+  quests). Moving a quest after it began (BeginQuest on the party + ForgetQuest
+  on the host) DOUBLED the markers/spawners: don't.
+- Party quests are saved every 10 s to `sdmp_party_quests.txt` (quest class
+  path | current state ID) and restarted from that state when the party is
+  made again. One file, not per save slot. `sdmp.ps1` deletes it before test
+  runs.
+- Open: dialogue-started quests (quest givers) stay personal; whether the
+  journal/compass/map markers look right for party quests needs eyes; party
+  task progress by the joiner (e.g. joiner loots the classified container)
+  untested. New test `quest` (in the suite).
+- `main.lua` is at Lua's 200 top-level locals limit: new modules go inside
+  `do ... end` (export through a table such as `CS.QP`). Breaking the limit
+  means "too many local variables" in UE4SS.log and no mod at all.

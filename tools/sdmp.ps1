@@ -15,7 +15,7 @@ One command instead of copy + double-click + open the log + grep.
   kill                   close every running game instance
 
 Each run's logs are kept in research\stage\runs\<time>-<test>\ (gitignored).
-Tests: downed door persist well cloth loot build pick vehicle skills zombie combat
+Tests: downed door persist well cloth quest loot build pick vehicle skills zombie combat
 (combat and loot have hand-only halves; steam needs Steam and runs host only).
 #>
 param(
@@ -39,7 +39,7 @@ $ProcName = "SurrounDead-Win64-Shipping"
 
 # Tests the suite runs by default. Order: quick + independent first; downed
 # last because dying empties the test joiner's inventory.
-$SuiteTests = @("door", "well", "cloth", "build", "persist", "pick", "vehicle", "skills", "zombie", "loot", "downed")
+$SuiteTests = @("door", "well", "cloth", "quest", "build", "persist", "pick", "vehicle", "skills", "zombie", "loot", "downed")
 
 function Say($msg, $color = "Gray") { Write-Host $msg -ForegroundColor $color }
 
@@ -67,7 +67,8 @@ function Reset-Handoff {
     }
     # Old logs would otherwise be read back as this run's results if the mod
     # never loads (e.g. UE4SS fails to start after a game update).
-    foreach ($f in "sdmp_host.log", "sdmp_client.log") {
+    # (and the co-op party quest list, so test quests don't pile up)
+    foreach ($f in "sdmp_host.log", "sdmp_client.log", "sdmp_party_quests.txt") {
         $p = Join-Path $ModDir $f
         if (Test-Path $p) { Remove-Item -LiteralPath $p -Force }
     }
