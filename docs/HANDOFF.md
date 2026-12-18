@@ -910,3 +910,36 @@ test the exit.
   session (`-sdmpplay=host|join:IP`), not only in `-sdmpauto` test runs.
 - **Calling a BndEvt__ button event from Lua crashes** (writing 0xffffffff).
   Use real functions such as ReturnToMenu, or OpenLevel.
+
+## Crawlers in the ground on the joiner (2026-12-18)
+
+Each machine rolls its own zombie archetypes at spawn (BP_MasterZombie_C
+`*ArchetypeChance`, `Archetype_Crawler`). So the same zombie could crawl for
+the host and walk for the joiner, or the other way round.
+
+What makes a crawler:
+- capsule half height 40 instead of 75
+- AnimBP `Movement Blendspace` = `/Game/AI/Zombies/CrawlerAILocomotion`
+- mesh relative Z -32 instead of -75
+- slower speeds
+
+`Crawler?` stays false on crawlers, so don't use it.
+
+On a joiner, movement smoothing also pulls the mesh back to
+`BaseTranslationOffset` (-75), so even a joiner-side crawler sat 43 units in
+the ground.
+
+The fix uses the swing signal (`AnimRootMotionTranslationScale`), whose
+thousands digit now also carries the host's state:
+- 1000 = walks, 3000 = crawls, 0 = not marked yet.
+- The host marks every zombie once a second (`zaHostMarkCrawlers`), and its
+  swing hook keeps the digit.
+- Joiners read only `code % 1000` for swings.
+- `zaSyncCrawl` copies the capsule, the blendspace and the base/mesh offsets;
+  `zaCrawlerFeet` keeps the mesh at -(hh-8).
+
+Live check: 44 of 44 zombies near the players matched host and joiner, by
+crawl state, blendspace and feet height.
+
+Helpers defined above `local function dnValid` (line ~2700) can't call it,
+because it's a later local. Use `ZA.ok` in the ZA helpers.

@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.2-beta"
+local SDMP_VERSION = "0.1.3-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -2384,7 +2384,7 @@ pcall(function()
         if not idx then return end   -- not an attack (hit reaction, death...)
         local k = z:GetAddress()
         ZA.cnt[k] = 1 - (ZA.cnt[k] or 0)
-        local v = 1.0 + (ZA.cnt[k] * 500 + idx) / 1e6
+        local v = 1.0 + (zaBase(z) + ZA.cnt[k] * 500 + idx) / 1e6
         pcall(function() z.AnimRootMotionTranslationScale = v end)
         pcall(function() StaticFindObject("/Script/NetCore.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
         pcall(function() z:ForceNetUpdate() end)
@@ -2397,6 +2397,113 @@ function zaSound(z)
     if not zaHas(z, "AttackSound") then return nil end
     local snd = safe(function() return z.AttackSound end, nil)
     return (snd and safe(function() return snd:IsValid() end, false)) and snd or nil
+end
+-- Crawling zombies sat half in the ground on joiners' screens. The game makes
+-- a crawler by shrinking its capsule (half height 75 -> 40) and raising the
+-- mesh (relative Z -75 -> -32) on the server. The capsule size reaches the
+-- joiner, but the mesh offset doesn't: a joiner's movement smoothing keeps
+-- pulling the mesh back to BaseTranslationOffset (-75), 43 units below the
+-- crawler's capsule floor. Give low-capsule zombies a matching base offset.
+ZA.feet = {}
+function zaCrawlerFeet(z, key)
+    local hh = safe(function() return z.CapsuleComponent:GetScaledCapsuleHalfHeight() end, nil)
+    if type(hh) ~= "number" or hh <= 0 then return end
+    local want = ZA.feet[key]
+    if hh < 60 then
+        local b = safe(function() return z.BaseTranslationOffset end, nil)
+        if not b then return end
+        local target = -(hh - 8)
+        if math.abs(b.Z - target) > 1 then
+            if not want then want = { X = b.X, Y = b.Y, Z = b.Z }; ZA.feet[key] = want end
+            pcall(function() z.BaseTranslationOffset = { X = b.X, Y = b.Y, Z = target } end)
+            local m = z.Mesh
+            local r = safe(function() return m.RelativeLocation end, nil)
+            if r then pcall(function() m:K2_SetRelativeLocation({ X = r.X, Y = r.Y, Z = target }, false, {}, true) end) end
+            ZA.feetN = (ZA.feetN or 0) + 1
+            if ZA.feetN <= 3 then log(("ZA: crawling %s lifted out of the ground (mesh %.0f -> %.0f)"):format(className(z), b.Z, target)) end
+        end
+    elseif want then   -- stood back up: put the normal offset back
+        pcall(function() z.BaseTranslationOffset = want end)
+        ZA.feet[key] = nil
+    end
+end
+-- Crawlers: each machine rolls its own zombie archetypes at spawn, so the
+-- same zombie could crawl for the host and walk for the joiner, or the other
+-- way round (and then sit half in the ground, see zaCrawlerFeet). The host
+-- puts the real state in the swing signal's thousands digit: 1000 = walks,
+-- 3000 = crawls (0 = not marked yet). Joiners copy what makes a crawler: the
+-- capsule half height, the locomotion blendspace and the mesh height.
+ZA.ok = function(o) return o ~= nil and safe(function() return o:IsValid() end, false) == true end
+ZA.CRAWL_BS = "/Game/AI/Zombies/CrawlerAILocomotion.CrawlerAILocomotion"
+ZA.walkBS = {}
+function zaLow(z)
+    local hh = safe(function() return z.CapsuleComponent:GetUnscaledCapsuleHalfHeight() end, nil)
+    return type(hh) == "number" and hh > 0 and hh < 60, hh
+end
+function zaBase(z)
+    return zaLow(z) and 3000 or 1000
+end
+function zaHostMarkCrawlers()
+    ZA.mt = (ZA.mt or 0) + 1
+    if ZA.mt % 4 ~= 0 then return end   -- once a second
+    local helper
+    for _, z in ipairs(CS_allZombies()) do
+        if ZA.ok(z) then
+            local v = safe(function() return z.AnimRootMotionTranslationScale end, nil)
+            if type(v) == "number" then
+                local code = math.floor((v - 1.0) * 1e6 + 0.5)
+                local swing = code % 1000
+                local base = zaBase(z)
+                if code - swing ~= base then
+                    pcall(function() z.AnimRootMotionTranslationScale = 1.0 + (base + swing) / 1e6 end)
+                    helper = helper or StaticFindObject("/Script/NetCore.Default__NetPushModelHelpers")
+                    pcall(function() helper:MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
+                    pcall(function() z:ForceNetUpdate() end)
+                end
+            end
+        end
+    end
+end
+function zaSyncCrawl(z, key, base)
+    if base ~= 1000 and base ~= 3000 then return end
+    local hostLow = base == 3000
+    local low = zaLow(z)
+    local anim = safe(function() return z.Mesh:GetAnimInstance() end, nil)
+    local cn = className(z)
+    if not low and ZA.ok(anim) and not ZA.walkBS[cn] then
+        local bs = safe(function() return anim["Movement Blendspace"] end, nil)
+        if ZA.ok(bs) and not bs:GetFName():ToString():find("Crawler") then ZA.walkBS[cn] = bs end
+    end
+    if low == hostLow then return end
+    local cap = safe(function() return z.CapsuleComponent end, nil)
+    if not ZA.ok(cap) then return end
+    local bs
+    if hostLow then
+        bs = StaticFindObject(ZA.CRAWL_BS)
+        if not ZA.ok(bs) then pcall(LoadAsset, "/Game/AI/Zombies/CrawlerAILocomotion"); bs = StaticFindObject(ZA.CRAWL_BS) end
+        pcall(function() cap:SetCapsuleHalfHeight(40.0, true) end)
+    else
+        bs = ZA.walkBS[cn]
+        if not ZA.ok(bs) then   -- no walker of this class seen yet: the stock blendspaces
+            local path = cn:find("Infected") and "/Game/AI/Zombies/Infected/ZombieInfectedAILocomotion" or "/Game/AI/Zombies/Roamer/ZombieAILocomotion"
+            local nm = path:match("([^/]+)$")
+            bs = StaticFindObject(path .. "." .. nm)
+            if not ZA.ok(bs) then pcall(LoadAsset, path); bs = StaticFindObject(path .. "." .. nm) end
+        end
+        local cdo = safe(function() return z:GetClass():GetCDO() end, nil)
+        local hh = cdo and safe(function() return cdo.CapsuleComponent:GetUnscaledCapsuleHalfHeight() end, nil) or 75.0
+        local rel = cdo and safe(function() return cdo.Mesh.RelativeLocation.Z end, nil) or -75.0
+        pcall(function() cap:SetCapsuleHalfHeight(hh, true) end)
+        local b = safe(function() return z.BaseTranslationOffset end, nil)
+        if b then pcall(function() z.BaseTranslationOffset = { X = b.X, Y = b.Y, Z = rel } end) end
+        local m = z.Mesh
+        local r = safe(function() return m.RelativeLocation end, nil)
+        if r then pcall(function() m:K2_SetRelativeLocation({ X = r.X, Y = r.Y, Z = rel }, false, {}, true) end) end
+        ZA.feet[key] = nil
+    end
+    if ZA.ok(anim) and ZA.ok(bs) then pcall(function() anim["Movement Blendspace"] = bs end) end
+    ZA.crawlN = (ZA.crawlN or 0) + 1
+    if ZA.crawlN <= 5 then log(("ZA: %s now %s like on the host (blendspace %s)"):format(cn, hostLow and "crawls" or "walks", ZA.ok(bs) and bs:GetFName():ToString() or "unchanged")) end
 end
 local function zombieSwingMirror()
     if not worldSettled() then return end
@@ -2411,6 +2518,7 @@ local function zombieSwingMirror()
     if report then st.at = ZA.tick + 4 end
     if isHost then   -- host / single player: real swings
         if report and (ZA.hostSaid or 0) < 3 then ZA.hostSaid = (ZA.hostSaid or 0) + 1; log("ZA status: has authority, not mirroring") end
+        pcall(zaHostMarkCrawlers)
         return
     end
     local players = {}
@@ -2441,6 +2549,7 @@ local function zombieSwingMirror()
                     pcall(function() z.DamageMultiplier = 0 end)
                     pcall(function() z["CanCauseRadDamage?"] = false end)
                 end
+                pcall(zaCrawlerFeet, z, key)
                 local dead = zaHas(z, "IsDead?") and safe(function() return z["IsDead?"] end, false) == true
                 local zl = safe(function() return z:K2_GetActorLocation() end, nil)
                 st.nz = st.nz + 1
@@ -2457,11 +2566,13 @@ local function zombieSwingMirror()
                 -- the host's swing signal
                 local sv = safe(function() return z.AnimRootMotionTranslationScale end, nil)
                 if type(sv) == "number" then
+                    local code = math.floor((sv - 1.0) * 1e6 + 0.5)
+                    local swing = code % 1000
+                    pcall(zaSyncCrawl, z, key, code - swing)
                     local prev = ZA.last[key]
-                    ZA.last[key] = sv
-                    if prev and math.abs(sv - prev) > 5e-7 and sv > 1.0000005 and not dead then
-                        local code = math.floor((sv - 1.0) * 1e6 + 0.5)
-                        local idx = code % 500
+                    ZA.last[key] = swing
+                    if prev and swing ~= prev and swing > 0 and not dead then
+                        local idx = swing % 500
                         local m = zaMontage(z, idx)
                         if m then
                             local anim = safe(function() return z.Mesh:GetAnimInstance() end, nil)
