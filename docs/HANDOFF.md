@@ -807,7 +807,33 @@ FindAllOf, skip the Default__), and Jig's `LoadJigComponent` reads FROM it.
   path | current state ID) and restarted from that state when the party is
   made again. One file, not per save slot. `sdmp.ps1` deletes it before test
   runs.
-- Open: dialogue-started quests (quest givers) stay personal; whether the
+- Quest givers: the settlement officer's dialogue starts its bounty with the
+  `Quest_Event_RandomBounty_C` event, which calls the bounty manager, so it
+  lands in the party too. Checked by running that event for the joiner's
+  component on the host: party 0 -> 1, joiner/host own lists unchanged.
+- **Quest rewards (0.1.4).** Narrative events default to
+  `PartyEventPolicy = Party` (0): on a party quest the reward ran once and the
+  XP went to one player. `QP.rewardsForAll` sets `AllPartyMembers` (1) on every
+  `Quest_Event_RewardPlayerXP_C` / `Quest_Event_RewardGiveItem_C` it finds
+  (every 2 s on the host), so the reward runs per member. A joiner's level
+  lives on the joiner's own client, so the host-side `AddXP` on their
+  controller copy does nothing they see: `PK.rwHook` (post hook on the XP
+  reward's `ExecuteEvent`) sends the amount down the oxygen carrier with
+  k = 90 (`PK.LVK`); the joiner runs `LevellingComponent:AddXP(xp,false,{})`
+  then `Event_levelBar()` (AddXP alone only fills `BufferXP`; levelBar applies
+  it). The `quest` test now finishes the party quest and checks the joiner's
+  XP went up. Item rewards per member are set the same way but untested.
+- **Dead bodies on the joiner's screen (0.1.4).** After a death + respawn the
+  old body fell through the ground forever on clients (host has it lying in
+  place, `PlayerDead?` true; the client copy stays in MovementMode 3). The
+  client ghost sweep (`dnGhostSweep`, every 250 ms) remembers each player
+  body's last non-falling spot; a dead body falling 4 m below it is put back
+  there and gets `CharacterMovement:DisableMovement()`.
+- Seen once in a suite run (zombie test, 2026-12-18): the joiner crashed about
+  a second after respawning and being moved next to the host (access
+  violation, stack all ntdll). Three forced death/respawns with a call trace
+  on did not reproduce it. Watch for it in playtests.
+- Open: whether the
   journal/compass/map markers look right for party quests needs eyes; party
   task progress by the joiner (e.g. joiner loots the classified container)
   untested. New test `quest` (in the suite).

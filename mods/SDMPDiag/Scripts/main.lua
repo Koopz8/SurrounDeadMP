@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.3-beta"
+local SDMP_VERSION = "0.1.4-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -2992,6 +2992,27 @@ local function dnGhostSweep()
         if dnValid(p) then
             local role = safe(function() return p:GetLocalRole() end, 0)
             if type(role) == "userdata" then role = safe(function() return role:get() end, 0) end
+            if role == 1 or role == 2 then
+                -- a dead player's body (the old one after a respawn) falls
+                -- through the ground on clients: the host stops sending its
+                -- movement and the copy here keeps falling. Put it back where
+                -- it was last seen standing and stop it moving.
+                local k = safe(function() return p:GetAddress() end, 0)
+                local cm = safe(function() return p.CharacterMovement end, nil)
+                local mode = dnValid(cm) and safe(function() return cm.MovementMode end, 0) or 0
+                if type(mode) == "userdata" then mode = safe(function() return mode:get() end, 0) end
+                local l = safe(function() return p:K2_GetActorLocation() end, nil)
+                DN.okLoc = DN.okLoc or {}
+                if mode ~= 3 and l then DN.okLoc[k] = { X = l.X, Y = l.Y, Z = l.Z }
+                elseif mode == 3 and l and DN.okLoc[k] and l.Z < DN.okLoc[k].Z - 400
+                    and safe(function() return p["PlayerDead?"] end, false) == true then
+                    local o = DN.okLoc[k]
+                    pcall(function() cm:DisableMovement() end)
+                    pcall(function() p:K2_SetActorLocation(o, false, {}, true) end)
+                    DN.okLoc[k] = nil
+                    log(("DN: a dead player's body was falling through the ground - put it back at %.0f,%.0f,%.0f"):format(o.X, o.Y, o.Z))
+                end
+            end
             if role == 3 then
                 local k = safe(function() return p:GetAddress() end, 0)
                 if not DN.ghosts[k] then
@@ -3427,11 +3448,28 @@ QP.clientTick = function()
     end
     QP.ui, QP.uiParty = ui, pk
 end
+-- A party quest's events run once for the party by default (policy Party),
+-- and the XP/item reward then lands on one member. Make rewards fire for
+-- every member. Covers the class templates and running quests' copies.
+QP.REWARDS = { "Quest_Event_RewardPlayerXP_C", "Quest_Event_RewardGiveItem_C" }
+QP.rewardsForAll = function()
+    local n = 0
+    for _, cn in ipairs(QP.REWARDS) do
+        for _, e in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            if dnValid(e) then
+                local v = safe(function() local x = e.PartyEventPolicy; return type(x) == "userdata" and x:get() or x end, nil)
+                if v == 0 then pcall(function() e.PartyEventPolicy = 1 end); n = n + 1 end
+            end
+        end
+    end
+    if n > 0 then QP.rwN = (QP.rwN or 0) + n; if QP.rwN <= 40 then log(("QP: %d quest reward(s) now go to every party member"):format(n)) end end
+end
 QP.hostTick = function()
     QP.t = QP.t + 1
     if QP.t % 8 ~= 0 then return end   -- every 2 s
     QP.hook()
     if not dnCoop() then return end
+    pcall(QP.rewardsForAll)
     if not dnValid(QP.party) then
         local gs
         for _, g in ipairs(safe(function() return FindAllOf("GameStateBase") end, nil) or {}) do if dnValid(g) then gs = g end end
@@ -4926,6 +4964,7 @@ PK.hook = function()
         local n = -v + PK.OXY          -- = k * 1e6 + xp * 1000
         local k = math.floor(n / 1000000)
         local xp = (n - k * 1000000) / 1000
+        if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
         local sk = PK.XP[k]
         local comp = sk and PK.compOf(safe(function() return me.Controller end, nil) or dnLocalPC(), "PassiveSkillsComponent_C")
         if comp then
@@ -4939,7 +4978,47 @@ PK.hook = function()
     log(("PERK: perk hooks controller=%s xp=%d oxygen=%s"):format(tostring(ok1), okx, tostring(oko)))
 end
 -- host: flush XP owed to joiners (one carrier call per skill)
+-- Quest XP rewards. A co-op party quest's reward event runs once per party
+-- member (QP sets PartyEventPolicy = AllPartyMembers), but a joiner's level
+-- lives on the joiner's own client (its LevellingComponent there), so the
+-- host's AddXP on the joiner's controller copy never reaches them. Send the
+-- amount down the oxygen carrier as k = PK.LVK; the joiner adds it with its
+-- own AddXP + Event_levelBar (which applies the pending XP to the bar).
+PK.LVK = 90
+PK.RW_CLS = "/Game/Quests/Events/Reward/Quest_Event_RewardPlayerXP.Quest_Event_RewardPlayerXP_C"
+PK.rwHook = function()
+    if PK.rwHooked then return end
+    PK.rwTry = (PK.rwTry or 0) + 1
+    if PK.rwTry % 20 ~= 1 then return end
+    if not dnValid(StaticFindObject(PK.RW_CLS)) then pcall(LoadAsset, PK.RW_CLS:match("^(.-)%.")) end
+    if not dnValid(StaticFindObject(PK.RW_CLS)) then return end
+    local ok = pcall(RegisterHook, PK.RW_CLS .. ":ExecuteEvent", function(ctx, tgt, ctl)
+        if not dnIsHost() then return end
+        local c = safe(function() return ctl:get() end, nil)
+        if not dnValid(c) or safe(function() return c:IsLocalController() end, true) then return end
+        local amt = safe(function() return ctx:get().Amount end, 0) or 0
+        local p = safe(function() return c.Pawn end, nil)
+        if amt <= 0 or not dnValid(p) then return end
+        local v = math.min(math.floor(amt + 0.5), 999999)
+        local ok2 = pcall(function() p:Client_UpdateOxygenUI(PK.OXY - (PK.LVK * 1000000 + v)) end)
+        log(("PERK: quest reward %d XP sent to a joiner -> %s"):format(v, tostring(ok2)))
+    end)
+    PK.rwHooked = ok
+    log("PERK: quest XP reward hook -> " .. tostring(ok))
+end
+PK.gotLevelXP = function(me, amt)
+    local pc = safe(function() return me.Controller end, nil)
+    if not dnValid(pc) then pc = dnLocalPC() end
+    local lc = dnValid(pc) and safe(function() return pc.LevellingComponent end, nil)
+    if not dnValid(lc) then return end
+    local before = safe(function() return lc.CurrentXP end, 0)
+    local ok = pcall(function() lc:AddXP(amt + 0.0, false, {}) end)
+    pcall(function() lc:Event_levelBar() end)
+    PK.lvGot = (PK.lvGot or 0) + 1
+    log(("PERK: host sent a quest reward of %d XP -> %s (xp %.0f before)"):format(amt, tostring(ok), before or 0))
+end
 PK.flush = function()
+    pcall(PK.rwHook)
     for key, e in pairs(PK.pend) do
         PK.pend[key] = nil
         local p = dnValid(e.pc) and safe(function() return e.pc.Pawn end, nil)
@@ -6215,7 +6294,21 @@ do
             pcall(QPm.save)
             fwrite("sdmp_phase.txt", "quest1")
             z.ph, z.tp = "end", z.t
-        elseif z.ph == "end" and z.t == z.tp + 10 then
+        elseif z.ph == "end" and z.t == z.tp + 6 then
+            -- finish the party quest: both players should get the XP reward
+            pcall(QPm.rewardsForAll)
+            local n = 0
+            for _, qw in ipairs(safe(function() return QPm.party:GetInProgressQuests() end, nil) or {}) do
+                local q = safe(function() return qw:get() end, nil) or qw
+                for _, bw in ipairs(safe(function() return q:GetBranches() end, nil) or {}) do
+                    local b = safe(function() return bw:get() end, nil) or bw
+                    pcall(function() b.QuestTasks:ForEach(function(_, tw) local t = tw:get()
+                        if dnValid(t) and not t:IsComplete() then n = n + 1; pcall(function() t:CompleteTask() end) end end) end)
+                end
+            end
+            alog(("QT: finished the party quest (%d tasks)"):format(n))
+            fwrite("sdmp_phase.txt", "quest1 quest2")
+        elseif z.ph == "end" and z.t == z.tp + 30 then
             alog("QT done")
             fwrite("sdmp_done.txt", "1")
         end
@@ -6233,6 +6326,19 @@ do
             local n = dnValid(p) and #(safe(function() return p:GetInProgressQuests() end, nil) or {}) or 0
             local hud = dnValid(CS.QP.ui) and CS.QP.uiParty ~= 0
             alog(("QT RESULT(client) I see the co-op party's quests: party=%s quests=%d questHUD=%s -> %s"):format(tostring(dnValid(p)), n, tostring(hud), (n > 0 and hud) and "PASS" or "FAIL"))
+            local lc = safe(function() return dnLocalPC().LevellingComponent end, nil)
+            A.qXP0 = dnValid(lc) and (lc.CurrentLevel * 1e7 + lc.CurrentXP) or 0
+        end)
+    end
+    A.qClient2 = function()
+        if A.qc2 or not (fread("sdmp_phase.txt") or ""):find("quest2") then return end
+        A.qc2 = true
+        gameDelay(6000, function()
+            local lc = safe(function() return dnLocalPC().LevellingComponent end, nil)
+            local now = dnValid(lc) and (lc.CurrentLevel * 1e7 + lc.CurrentXP) or 0
+            local got = PK.lvGot or 0
+            alog(("QT RESULT(client) I got the party quest's XP reward: rewards=%d xp/level went up=%s -> %s"):format(got,
+                tostring(now > (A.qXP0 or 0)), (got > 0 and now > (A.qXP0 or 0)) and "PASS" or "FAIL"))
         end)
     end
     A.clClient = function()
@@ -8739,7 +8845,7 @@ do
             if A.test == "door" then pcall(A.doorClient) end
             if A.test == "well" then pcall(A.wellClient) end
             if A.test == "cloth" then pcall(A.clClient) end
-            if A.test == "quest" then pcall(A.qClient) end
+            if A.test == "quest" then pcall(A.qClient); pcall(A.qClient2) end
             if A.test == "loot" then pcall(A.lootClient) end
             if A.test == "build" then pcall(A.buildClient) end
             if A.test == "pick" then pcall(A.pkClient) end
