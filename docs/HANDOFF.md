@@ -814,3 +814,57 @@ FindAllOf, skip the Default__), and Jig's `LoadJigComponent` reads FROM it.
 - `main.lua` is at Lua's 200 top-level locals limit: new modules go inside
   `do ... end` (export through a table such as `CS.QP`). Breaking the limit
   means "too many local variables" in UE4SS.log and no mod at all.
+
+## Joiner quest HUD, big zombies (2026-12-18, later)
+
+### Joiner quest HUD
+The joiner never had `BP_CustomNarrativeDefaultUI_C` (the "Quest started"
+popup, quest tracker and dialogue window). On the host it exists and is bound
+to the host's NarrativeComponent. `QP.clientTick` makes one on the client with
+`WidgetBlueprintLibrary:Create(pc, cls, pc)` and AddToViewport. Then it calls
+`Bind To Component` twice: first with the joiner's own component (dialogue and
+personal quests), then with the co-op party (shared quests). Last, it puts the
+joiner's own component back in `ui.NarrativeComponent`, so the dialogue buttons
+talk to it.
+
+Calling it as `ui["Bind To Component"](ui, c)` does nothing. Fetch the
+UFunction with StaticFindObject(".._C:Bind To Component") and call it with
+`fn(ui, c)`.
+
+GetNarrativeComponent now returns the party for these callers, on both
+machines, whenever the party has quests in progress:
+- `Journal_QuestsUI_C`
+- `BP_PlayerCharacter_C`, except while that player is in a dialogue
+
+Quest sources (Laptop/Bounty/Quest) still route to the party on the host only.
+The quest test's client RESULT now also needs `questHUD=true`.
+
+### Big zombies
+`BP_ZombieBoss_C` (all the Boss/Types classes) derives from BP_MainEnemy_C,
+not from BP_MasterZombie_C. It has `AttackMontage` (an array of montages) but
+no `AttackMontages`, no `AttackSound`, no `IsDead?`, and its AttackDamage is a
+struct.
+
+Reading a property the class doesn't have returns a garbage object, not nil.
+Passing that object to PlaySoundAtLocation crashed the joiner
+(EXCEPTION_ACCESS_VIOLATION reading 0xffffffffffffffff) about 1 s after any
+boss swing near them. That crash already happened with the old code, because
+BP_ZombieBoss_Military_Small_C spawns naturally.
+
+The zombie mirror code now checks every property per class with
+`zaHas(z, name)` before reading it. `CS_allZombies()` covers both the
+BP_MasterZombie_C and BP_ZombieBoss_C families.
+
+Verified: a spawned Juggernaut next to the joiner, with 651 of 651 host swings
+mirrored, no crash, and the swings visible on the joiner's screen.
+
+How to find a crash like this: from a probe, set a `debug.sethook` call hook
+that appends the caller's line number to a file before every C call, flushing
+each time. The last lines in the file show the Lua line that made the fatal
+native call.
+
+Suite 2026-12-18 11:15: 11 of 12 passed. `cloth` failed once: the host didn't
+see the joiner's jacket. The joiner equipped it in the same second as the
+host's 15 s "player joined" clothing resend. A rerun passed. This race is
+probably real (equipping exactly when the resend goes out); a fix would be to
+skip the resend for a slot whose mesh changed in the last couple of seconds.

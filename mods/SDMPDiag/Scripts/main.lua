@@ -2219,6 +2219,13 @@ local function worldSettled()
 end
 
 local ZF = { touched = {}, logged = 0 }
+-- regular zombies plus the big ones (BP_ZombieBoss_C is a BP_MainEnemy, not
+-- a BP_MasterZombie; same AttackMontage / PlayAnimMontage attack setup)
+function CS_allZombies()
+    local out = safe(function() return FindAllOf("BP_MasterZombie_C") end, nil) or {}
+    for _, b in ipairs(safe(function() return FindAllOf("BP_ZombieBoss_C") end, nil) or {}) do out[#out + 1] = b end
+    return out
+end
 local function zombieAnimFix()
     if not worldSettled() then return end
     local world = UEHelpers.GetWorld()
@@ -2238,7 +2245,7 @@ local function zombieAnimFix()
     end
     if #remote == 0 and next(ZF.touched) == nil then return end
     local seen = {}
-    local zs = safe(function() return FindAllOf("BP_MasterZombie_C") end, nil) or {}
+    local zs = CS_allZombies()
     for _, z in ipairs(zs) do
         if safe(function() return z:IsValid() end, false) then
             local key = safe(function() return z:GetAddress() end, nil)
@@ -2314,9 +2321,31 @@ local ZA = { next = {}, tick = 0, plays = 0, logged = 0, sndErr = false, last = 
 -- Attack montage list: AttackMontage (array of montages) until the 2026-11
 -- update, now AttackMontages (array of Struct_AnimPossibility {Animation, Possibility}).
 local ZA_ANIM = "Animation_4_150B78944C0D717AB760698360B2BAE9"
+-- Reading a property a class doesn't have gives a garbage object that crashes
+-- natively when used (pcall can't catch it), and zombie classes differ: big
+-- zombies (BP_ZombieBoss_*) have AttackMontage but no AttackMontages and no
+-- AttackSound. So look properties up per class first.
+ZA.props = {}
+function zaHas(z, name)
+    local cn = className(z)
+    local t = ZA.props[cn]
+    if not t then
+        t = {}
+        local k = safe(function() return z:GetClass() end, nil)
+        while k and safe(function() return k:IsValid() end, false) do
+            pcall(function() k:ForEachProperty(function(p) t[p:GetFName():ToString()] = true end) end)
+            k = safe(function() return k:GetSuperStruct() end, nil)
+        end
+        ZA.props[cn] = t
+    end
+    return t[name] == true
+end
 local function zaList(z)
-    local arr = safe(function() local a = z.AttackMontages; if a and a:GetArrayNum() > 0 then return a end end, nil)
-    if arr then return arr, true end
+    if zaHas(z, "AttackMontages") then
+        local arr = safe(function() local a = z.AttackMontages; if a and a:GetArrayNum() > 0 then return a end end, nil)
+        if arr then return arr, true end
+    end
+    if not zaHas(z, "AttackMontage") then return nil, false end
     return safe(function() return z.AttackMontage end, nil), false
 end
 local function zaMontage(z, i)   -- i is 1-based
@@ -2362,6 +2391,12 @@ pcall(function()
         if ZA.events <= 3 then log(("ZA: host swing %d tagged (montage %d)"):format(ZA.events, idx)) end
     end)
 end)
+-- The swing sound (big zombies have none; see zaHas).
+function zaSound(z)
+    if not zaHas(z, "AttackSound") then return nil end
+    local snd = safe(function() return z.AttackSound end, nil)
+    return (snd and safe(function() return snd:IsValid() end, false)) and snd or nil
+end
 local function zombieSwingMirror()
     if not worldSettled() then return end
     local world = UEHelpers.GetWorld()
@@ -2391,21 +2426,21 @@ local function zombieSwingMirror()
     st.nz, st.best, st.bspd, st.bdz = 0, 1e9, -1, 0
     local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local seen = {}
-    for _, z in ipairs(safe(function() return FindAllOf("BP_MasterZombie_C") end, nil) or {}) do
+    for _, z in ipairs(CS_allZombies()) do
         if safe(function() return z:IsValid() end, false) then
             local key = safe(function() return z:GetAddress() end, nil)
             if key then
                 seen[key] = true
                 -- client copy never deals damage; the host's copy does that
                 -- (AttackDamage since the 2026-11 update, DamageToDo before)
-                local dmgv = safe(function() return z.AttackDamage end, nil)
+                local dmgv = zaHas(z, "AttackDamage") and safe(function() return z.AttackDamage end, nil)
                 if type(dmgv) == "number" and dmgv ~= 0 then pcall(function() z.AttackDamage = 0 end) end
-                if safe(function() return z.DamageToDo end, 0) ~= 0 then
+                if zaHas(z, "DamageToDo") and safe(function() return z.DamageToDo end, 0) ~= 0 then
                     pcall(function() z.DamageToDo = 0 end)
                     pcall(function() z.DamageMultiplier = 0 end)
                     pcall(function() z["CanCauseRadDamage?"] = false end)
                 end
-                local dead = safe(function() return z["IsDead?"] end, false)
+                local dead = zaHas(z, "IsDead?") and safe(function() return z["IsDead?"] end, false) == true
                 local zl = safe(function() return z:K2_GetActorLocation() end, nil)
                 st.nz = st.nz + 1
                 if zl then
@@ -2434,8 +2469,9 @@ local function zombieSwingMirror()
                                 if not ZA.rm[key] then ZA.rm[key] = true; pcall(function() anim.RootMotionMode = 1 end) end
                             end
                             pcall(function() z:PlayAnimMontage(m, 1.0, FName("None")) end)
-                            if gs and gs:IsValid() and zl then
-                                pcall(function() gs:PlaySoundAtLocation(z, z.AttackSound, zl, { Pitch = 0, Yaw = 0, Roll = 0 }, 1.0, 1.0, 0.0, nil, nil, nil, nil) end)
+                            local snd = zaSound(z)
+                            if snd and gs and gs:IsValid() and zl then
+                                pcall(function() gs:PlaySoundAtLocation(z, snd, zl, { Pitch = 0, Yaw = 0, Roll = 0 }, 1.0, 1.0, 0.0, nil, nil, nil, nil) end)
                             end
                             if not ZA.gotEvent then log("ZA: first swing signal from the host - following the host's swings from now on") end
                             ZA.gotEvent = true
@@ -2475,9 +2511,10 @@ local function zombieSwingMirror()
                             end
                             if m and safe(function() return m:IsValid() end, false) then
                                 local ok = pcall(function() z:PlayAnimMontage(m, 1.0, FName("None")) end)
-                                if gs and gs:IsValid() then
+                                local snd = zaSound(z)
+                                if snd and gs and gs:IsValid() then
                                     local sok = pcall(function()
-                                        gs:PlaySoundAtLocation(z, z.AttackSound, zl, { Pitch = 0, Yaw = 0, Roll = 0 }, 1.0, 1.0, 0.0, nil, nil, nil, nil)
+                                        gs:PlaySoundAtLocation(z, snd, zl, { Pitch = 0, Yaw = 0, Roll = 0 }, 1.0, 1.0, 0.0, nil, nil, nil, nil)
                                     end)
                                     if not sok and not ZA.sndErr then ZA.sndErr = true; log("ZA: attack sound failed") end
                                 end
@@ -2488,8 +2525,10 @@ local function zombieSwingMirror()
                                 end
                             end
                         end
-                        local lo = safe(function() return z.TimeBetweenAttacksMin end, 1.45) or 1.45
-                        local hi = safe(function() return z.TimeBetweenAttacksMax end, 2.05) or 2.05
+                        local lo = zaHas(z, "TimeBetweenAttacksMin") and safe(function() return z.TimeBetweenAttacksMin end, 1.45) or 1.45
+                        local hi = zaHas(z, "TimeBetweenAttacksMax") and safe(function() return z.TimeBetweenAttacksMax end, 2.05) or 2.05
+                        if type(lo) ~= "number" then lo = 1.45 end
+                        if type(hi) ~= "number" then hi = 2.05 end
                         ZA.next[key] = ZA.tick + lo + math.random() * (hi - lo)
                     end
                 end
@@ -3132,9 +3171,24 @@ local function qpPath()
 end
 -- callers whose quests belong to everyone; dialogue (traders, quest givers,
 -- the character's own interact) stays personal
+-- quest sources: their new quests belong to everyone (host only). Dialogue
+-- (traders, quest givers) stays personal.
 QP.forParty = function(cn)
-    if cn:find("Trader") or cn:find("Giver") or cn:find("Dialogue") or cn == "BP_PlayerCharacter_C" then return false end
-    return cn:find("Laptop") ~= nil or cn:find("Bounty") ~= nil or cn:find("Quest") ~= nil or cn:find("Journal") ~= nil
+    if cn:find("Trader") or cn:find("Giver") or cn:find("Dialogue") or cn:find("Journal") or cn == "BP_PlayerCharacter_C" then return false end
+    return cn:find("Laptop") ~= nil or cn:find("Bounty") ~= nil or cn:find("Quest") ~= nil
+end
+-- display: the journal and the character (HUD tracker) show the party's
+-- quests while it has any - on both machines - except mid-dialogue, where the
+-- character needs the player's own component
+QP.isDisplay = function(cn) return cn:find("Journal") ~= nil or cn == "BP_PlayerCharacter_C" end
+QP.myComp = function()
+    if QP.mine and dnValid(QP.mine) then return QP.mine end
+    QP.mine = nil
+    for _, c in ipairs(FindAllOf("NarrativeComponent") or {}) do
+        local o = dnValid(c) and safe(function() return c:GetOwner() end, nil)
+        if dnValid(o) and className(o) == "BP_PlayerController_C" and safe(function() return o:IsLocalController() end, false) then QP.mine = c end
+    end
+    return QP.mine
 end
 QP.partyQuests = function(party)
     local out = {}
@@ -3184,8 +3238,9 @@ QP.hook = function()
     -- the caller is read in the pre hook; in the post hook the return value
     -- is replaced (set on the last param and returned, as UE4SS versions differ)
     local ok = pcall(RegisterHook, "/Script/Narrative.NarrativeFunctionLibrary:GetNarrativeComponent",
-        function(ctx, wc) QP.caller = safe(function() return className(wc:get()) end, "") end,
+        function(ctx, wc) if QP.off then return end; QP.caller = safe(function() return className(wc:get()) end, "") end,
         function(ctx, wc, rv)
+            if QP.off then return end
             local cn = QP.caller or ""
             QP.caller = nil
             local ok2, r = pcall(QP.pick, cn)
@@ -3198,26 +3253,67 @@ QP.hook = function()
 end
 QP.pick = function(cn)
     local party = QP.party
+    local me
     if not dnValid(party) then
-        -- joiner: the replicated party, for the journal only
         if dnIsHost() then return end
-        if not cn:find("Journal") then return end
-        local me = QP.mine and dnValid(QP.mine) and QP.mine or nil
-        if not me then
-            for _, c in ipairs(FindAllOf("NarrativeComponent") or {}) do
-                local o = dnValid(c) and safe(function() return c:GetOwner() end, nil)
-                if dnValid(o) and className(o) == "BP_PlayerController_C" and safe(function() return o:IsLocalController() end, false) then me = c end
-            end
-            QP.mine = me
-        end
-        local p = me and safe(function() return me:GetParty() end, nil)
-        if dnValid(p) and #(safe(function() return p:GetInProgressQuests() end, nil) or {}) > 0 then return p end
+        me = QP.myComp()
+        party = me and safe(function() return me:GetParty() end, nil)
+        if not dnValid(party) then return end
+    end
+    if QP.isDisplay(cn) then
+        if #(safe(function() return party:GetInProgressQuests() end, nil) or {}) == 0 then return end
+        me = me or QP.myComp()
+        if me and safe(function() return me:IsInDialogue() end, false) then return end
+    elseif not (dnIsHost() and QP.forParty(cn)) then
         return
     end
-    if not QP.forParty(cn) then return end
-    if cn:find("Journal") and #(safe(function() return party:GetInProgressQuests() end, nil) or {}) == 0 then return end
     if not QP.seen[cn] then QP.seen[cn] = true; log("QP: " .. cn .. " now uses the co-op party's quests") end
     return party
+end
+-- Joiners never got the quest/dialogue HUD (BP_CustomNarrativeDefaultUI: quest
+-- started/updated popups, tracker, and the dialogue window). The client makes
+-- it, binds it to its own component (dialogue, personal quests) and to the
+-- co-op party (shared quests), leaving the own component as the one its
+-- dialogue buttons talk to.
+QP.UI_CLS = "/Game/Quests/UI/BP_CustomNarrativeDefaultUI.BP_CustomNarrativeDefaultUI_C"
+QP.clientTick = function()
+    if dnIsHost() then return end
+    QP.ct = (QP.ct or 0) + 1
+    if QP.ct % 8 ~= 0 then return end
+    local me = QP.myComp()
+    local party = me and safe(function() return me:GetParty() end, nil)
+    if not dnValid(me) then return end
+    local pk = dnValid(party) and party:GetAddress() or 0
+    if dnValid(QP.ui) and QP.uiParty == pk then return end
+    local ui = QP.ui
+    if not dnValid(ui) then
+        for _, w in ipairs(safe(function() return FindAllOf("BP_CustomNarrativeDefaultUI_C") end, nil) or {}) do
+            if dnValid(w) and safe(function() return w:IsInViewport() end, false) then ui = w end
+        end
+    end
+    local bind = StaticFindObject(QP.UI_CLS .. ":Bind To Component")
+    if not dnValid(ui) then
+        local cls = StaticFindObject(QP.UI_CLS)
+        if not dnValid(cls) then pcall(LoadAsset, QP.UI_CLS:match("^(.-)%.")); cls = StaticFindObject(QP.UI_CLS) end
+        local pc = safe(function() return me:GetOwner() end, nil)
+        local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+        if not (dnValid(cls) and dnValid(pc) and dnValid(lib)) then return end
+        local ok, w = pcall(function() return lib:Create(pc, cls, pc) end)
+        if not (ok and dnValid(w)) then
+            if not QP.uiErr then QP.uiErr = true; log("QP: couldn't make the quest HUD: " .. tostring(w)) end
+            return
+        end
+        pcall(function() w:AddToViewport(0) end)
+        ui = w
+        pcall(function() bind(ui, me) end)
+        log("QP: made the joiner's quest/dialogue HUD")
+    end
+    if dnValid(party) then
+        pcall(function() bind(ui, party) end)
+        pcall(function() ui.NarrativeComponent = me end)
+        log("QP: quest HUD follows the co-op party too")
+    end
+    QP.ui, QP.uiParty = ui, pk
 end
 QP.hostTick = function()
     QP.t = QP.t + 1
@@ -3831,7 +3927,7 @@ gameLoop(250, function()
         -- (spawn-function hooks retired: they found Survival_SpawnPlayer, and running
         -- code from GI hooks during the Entry hop is a crash risk)
         if not worldSettled() then return end
-        if not dnIsHost() then pcall(dnGhostSweep); pcall(csClientWatch); pcall(gearVisualsSweep); pcall(joinerRespawnSweep); pcall(todClientTick); pcall(CS.QP.hook) end
+        if not dnIsHost() then pcall(dnGhostSweep); pcall(csClientWatch); pcall(gearVisualsSweep); pcall(joinerRespawnSweep); pcall(todClientTick); pcall(CS.QP.hook); pcall(CS.QP.clientTick) end
         if dnIsHost() then
             pcall(clothingSync)
             pcall(CS.QP.hostTick)
@@ -6023,7 +6119,8 @@ do
             end
             local p = me and safe(function() return me:GetParty() end, nil)
             local n = dnValid(p) and #(safe(function() return p:GetInProgressQuests() end, nil) or {}) or 0
-            alog(("QT RESULT(client) I see the co-op party's quests: party=%s quests=%d -> %s"):format(tostring(dnValid(p)), n, n > 0 and "PASS" or "FAIL"))
+            local hud = dnValid(CS.QP.ui) and CS.QP.uiParty ~= 0
+            alog(("QT RESULT(client) I see the co-op party's quests: party=%s quests=%d questHUD=%s -> %s"):format(tostring(dnValid(p)), n, tostring(hud), (n > 0 and hud) and "PASS" or "FAIL"))
         end)
     end
     A.clClient = function()
