@@ -1,4 +1,4 @@
-SurrounDead Co-op  -  v0.1.0-beta
+SurrounDead Co-op  -  v0.1.1-beta
 ===================================
 
 Two-player co-op for SurrounDead. One player hosts their save, a friend
@@ -15,6 +15,10 @@ INSTALL (both players)
    Win64\ue4ss\Mods\SurrounDeadCoop\config.txt
 
 Both players need the same version of the mod.
+
+Already have UE4SS from another mod? Since the November 2026 game update
+SurrounDead needs UE4SS 4.0 or newer (the one in this zip). Overwrite the
+old files when asked; an older UE4SS stops loading any Lua mod.
 
 To uninstall, delete dwmapi.dll and the ue4ss folder from Win64.
 

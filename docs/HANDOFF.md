@@ -700,3 +700,27 @@ FindAllOf, skip the Default__), and Jig's `LoadJigComponent` reads FROM it.
 - Other new file commands: `equipprobe`, `equipmelee`, `aimoff`, `combattrace`.
 - Computer use: the game that has focus keeps the mouse. Escape (pause) in that
   window frees it; then pick a window from the taskbar previews.
+
+## 2026-11-19 game update: UE 5.6, UE4SS v4 (fixed 2026-12-18)
+
+- The update moved the game to **UE 5.6** (`++UE5+Release-5.6-CL-44394996`).
+  UE4SS v3.0.1 never loads mods (waits forever for `DynamicClass`). Now on
+  **UE4SS v4.0.0** (`tools/UE4SS-v4.0.0.zip`, official release) with
+  `MinorVersion = 6` in `tools/release/UE4SS-settings.ini`. The old v3 C++ dev
+  mods (KismetDebugger, EventViewer, jsbLuaProfiler) were removed from the
+  game folder: they're built for v3 and would crash v4. v3 install backed up in
+  `research/ue4ss-v3-backup/`.
+- Renames in the update, all fixed in main.lua:
+  - inventory class `BP_JigMultiplayer_C` is now
+    `/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C`
+    (the pawn property is still `BP_JigMultiplayer`). Every Jig hook had been
+    failing silently (LA/PK/CR/BD forward = false).
+  - pawn property `HungerThirstComponent` is now `Hunger&ThirstComponent`
+    (use `pawn["Hunger&ThirstComponent"]`). Also fixes the joiner's hunger and
+    thirst HUD sync.
+  - the well's Drink is now `Jig.InteractOptions.Option2` (test only; real
+    players pick it from the menu).
+- pick test gives the joiner a campfire kit first if an earlier test (downed)
+  left it with nothing to drop.
+- Suite 10/10 PASS on 0.1.1-beta. Combat and crafting still need the hand
+  playtest in `docs/PLAYTEST-beta.md`.

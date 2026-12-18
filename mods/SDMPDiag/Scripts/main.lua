@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.0-beta"
+local SDMP_VERSION = "0.1.1-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -952,8 +952,8 @@ local function buildUI()
     local VAL = {
         Client_UpdateHealthUI = { "MedicalComponent", "Health" },
         Client_UpdateStaminaUI = { "StaminaComponent", "CurrentStamina" },
-        Client_UpdateHungerUI = { "HungerThirstComponent", "CurrentHunger" },
-        Client_UpdateThirstUI = { "HungerThirstComponent", "CurrentThirst" },
+        Client_UpdateHungerUI = { "Hunger&ThirstComponent", "CurrentHunger" },
+        Client_UpdateThirstUI = { "Hunger&ThirstComponent", "CurrentThirst" },
         Client_UpdateRadiationUI = { "RadiationComponent", "CurrentRadiation" },
     }
     for _, name in ipairs(UI_UPDATE) do
@@ -3910,7 +3910,7 @@ end
 local BD = { tag = "SDMP_BUILD", hooked = false, tries = 0, sent = 0, rx = 0, built = 0, pending = {} }
 CS.BD = BD
 local BD_COMP = "/Game/Blueprints/Components/BuildingComponent.BuildingComponent_C:"
-local BD_JIG = "/Game/JigSInventory/Jigsaw/Components/BP_JigMultiplayer.BP_JigMultiplayer_C:"
+local BD_JIG = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
 local function bdPath(o)
     local fn = safe(function() return o:GetFullName() end, "") or ""
     return fn:match("^%S+%s+(.+)$") or fn
@@ -4611,7 +4611,7 @@ gameLoop(3000, function() pcall(PK.send) end)
 BD.crHook = function()
     if BD.crHooked then return end
     BD.crHooked = true
-    local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigMultiplayer.BP_JigMultiplayer_C:"
+    local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
     local ok1 = pcall(RegisterHook, J .. "HandleServerFuncRequestCraft", function(ctx, comp, idx)
         local jig = ctx:get()
         local o = safe(function() return jig:GetOwner() end, nil)
@@ -4832,8 +4832,8 @@ local function pjWriteMeta(id, m)
     return true
 end
 local PJ_STATS = {
-    { "MedicalComponent", "Health" }, { "HungerThirstComponent", "CurrentHunger" },
-    { "HungerThirstComponent", "CurrentThirst" }, { "StaminaComponent", "CurrentStamina" },
+    { "MedicalComponent", "Health" }, { "Hunger&ThirstComponent", "CurrentHunger" },
+    { "Hunger&ThirstComponent", "CurrentThirst" }, { "StaminaComponent", "CurrentStamina" },
     { "LevellingComponent", "CurrentLevel" }, { "LevellingComponent", "CurrentXP" },
     { "RadiationComponent", "CurrentRadiation" },
 }
@@ -5610,7 +5610,7 @@ do
         PJ.enabled = true
         local cp = z.p
         if z.t == 6 then
-            local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigMultiplayer.BP_JigMultiplayer_C:"
+            local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
             for _, f in ipairs({ "AddNewItemSomewhere", "JigTryAddItemSomewhere", "GetContainerItems", "Save One Jig ContainerByIndex",
                                  "ReplaceLoadJigComponentByIndex", "SERVER_RequestLoadReplaceOneContainerByIndex",
                                  "SERVER_RequestSaveOneJigContainerByIndex", "SaveMultipleJigContainersByIndexes", "GetTotalCountOfItem" }) do
@@ -5707,12 +5707,12 @@ do
             pcall(function() best.CurrentWater = best.MaxWater end)
             alog(("WELL: %.0f away, water %s/%s - both moved there"):format(math.sqrt(bd), tostring(safe(function() return best.CurrentWater end, "?")), tostring(safe(function() return best.MaxWater end, "?"))))
         elseif z.t == 8 then
-            pcall(function() cp.HungerThirstComponent.CurrentThirst = 40.0 end)
-            z.before = safe(function() return cp.HungerThirstComponent.CurrentThirst end, -1)
+            pcall(function() cp["Hunger&ThirstComponent"].CurrentThirst = 40.0 end)
+            z.before = safe(function() return cp["Hunger&ThirstComponent"].CurrentThirst end, -1)
             alog("WELL: joiner thirst set to " .. tostring(z.before) .. " - joiner drinks next")
             fwrite("sdmp_phase.txt", "well1")
         elseif z.t == 20 then
-            local after = safe(function() return cp.HungerThirstComponent.CurrentThirst end, -1)
+            local after = safe(function() return cp["Hunger&ThirstComponent"].CurrentThirst end, -1)
             alog(("WELL RESULT: joiner thirst %s -> %s (server) -> %s"):format(tostring(z.before), tostring(after),
                 (type(after) == "number" and after > (z.before or 0) + 5) and "PASS" or "FAIL"))
             fwrite("sdmp_done.txt", "1")
@@ -5732,8 +5732,8 @@ do
             end
         end
         if not best then alog("WELL(client): no well near me"); return end
-        -- what pressing E on "Drink" does
-        local ok, err = pcall(function() best:OnExecuteInteract(me, { TagName = FName("Jig.InteractOptions.Option1") }) end)
+        -- what pressing E on "Drink" does (Option2 since the 2026-11 update; Option1 does nothing for thirst)
+        local ok, err = pcall(function() best:OnExecuteInteract(me, { TagName = FName("Jig.InteractOptions.Option2") }) end)
         alog(("WELL(client): drink at well %.0f away -> %s %s"):format(math.sqrt(bd), tostring(ok), tostring(err or ""):sub(1, 100)))
     end
     -- Loot test: the joiner picks an item up off the ground and opens a loot
@@ -5902,7 +5902,7 @@ do
             local hits = A.lootFromJoiner or 0
             alog(("LOOT RESULT joiner search request reached the host: %d time(s) -> %s"):format(hits, hits > 0 and "PASS" or "FAIL"))
         elseif z.t == 40 then
-            local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigMultiplayer.BP_JigMultiplayer_C:"
+            local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
             alog("LOOT sig SERVER_RequestMoveItemToAnotherComp: " .. PR.sig(J .. "SERVER_RequestMoveItemToAnotherComp"))
             alog("LOOT done")
             fwrite("sdmp_done.txt", "1")
@@ -6015,7 +6015,7 @@ do
             end)
             if not ok then alog("LOOTHOOK " .. f .. " not hooked: " .. tostring(err):sub(1, 80)) end
         end
-        local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigMultiplayer.BP_JigMultiplayer_C:"
+        local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
         for _, f in ipairs({ "SERVER_ForwardInteract", "SERVER_RequestData", "CLIENT_ContainerDataResponse" }) do
             local ok, err = pcall(RegisterHook, J .. f, function(ctx)
                 local who = safe(function() return className(ctx:get():GetOwner()) end, "?")
@@ -6344,7 +6344,7 @@ do
             end
             return tostring(o):sub(1, 40)
         end
-        local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigMultiplayer.BP_JigMultiplayer_C:"
+        local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
         local P = "/Game/JigSInventory/Jigsaw/Pickup/BP_JigPickupComponent.BP_JigPickupComponent_C:"
         local list = {
             J .. "SERVER_RequestAddActorToContainer", J .. "SERVER_RequestActorAddStackItem",
@@ -6570,7 +6570,7 @@ do
     A.cmdLootProbe = function()
         if A.ltHooked then alog("LT: already tracing"); return end
         A.ltHooked = true
-        local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigMultiplayer.BP_JigMultiplayer_C:"
+        local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
         local n = 0
         for _, f in ipairs({ "SERVER_RequestMoveItemToAnotherComp", "CLIENT_MoveItemToIndex", "CLIENT_MoveToIndexFailed",
                              "MC_MoveItemToIndex", "MC_ItemRemoved", "CLIENT_ItemRemoved", "CLIENT_NewItemAdded", "MC_NewItemAdded",
@@ -7257,10 +7257,18 @@ do
         if z.t == 3 then
             pcall(A.pkHooks)
         end
-        if z.ph == "wait" and z.t >= 8 then
+        if z.ph == "wait" and z.t >= 8 and z.t >= (z.giveUntil or 0) then
             -- the joiner's saved inventory arrives ~8-15 s after its body
             if PJ.itemCount(cp) > 3 or z.t >= 45 then
                 local u = A.pkUidOf(cp)
+                if not u and not z.gave then
+                    -- an earlier test (downed) can leave the test joiner empty-handed:
+                    -- hand it a campfire kit and try again
+                    z.gave = true; z.giveUntil = z.t + 6
+                    alog("PICK: joiner has nothing to drop, giving it a campfire kit first")
+                    pcall(A.cmdGive)
+                    return
+                end
                 if not u then alog("PICK: joiner has no item to drop"); z.ph = "end"; z.tp = z.t; return end
                 z.before = A.groundPickups("before drop")
                 z.d0 = PJ.itemCount(cp)

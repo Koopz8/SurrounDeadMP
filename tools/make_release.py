@@ -3,8 +3,8 @@
 Run from the repo root:  python tools/make_release.py
 
 The zip extracts straight into SurrounDead/Binaries/Win64 and contains:
-  dwmapi.dll + ue4ss/UE4SS.dll   UE4SS loader (from tools/UE4SS-dev.zip, no .pdb)
-  ue4ss/UE4SS-settings.ini       our settings (UE 5.3, console off)
+  dwmapi.dll + ue4ss/UE4SS.dll   UE4SS loader (UE4SS v4.0.0 release zip, tools/UE4SS-v4.0.0.zip)
+  ue4ss/UE4SS-settings.ini       our settings (UE 5.6, console off)
   ue4ss/Mods/...                 UE4SS's stock mods + shared libs (UEHelpers)
   ue4ss/Mods/SurrounDeadCoop/    the mod (Scripts/main.lua + enabled.txt)
   SurrounDeadCoop-README.txt
@@ -17,7 +17,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 MAIN = os.path.join(ROOT, "mods", "SDMPDiag", "Scripts", "main.lua")
-UE4SS_ZIP = os.path.join(TOOLS, "UE4SS-dev.zip")
+UE4SS_ZIP = os.path.join(TOOLS, "UE4SS-v4.0.0.zip")  # UE4SS-RE/RE-UE4SS release v4.0.0
 SETTINGS = os.path.join(TOOLS, "release", "UE4SS-settings.ini")
 README = os.path.join(TOOLS, "release", "README.txt")
 MOD = "SurrounDeadCoop"
