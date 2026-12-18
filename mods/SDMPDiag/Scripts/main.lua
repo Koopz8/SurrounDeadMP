@@ -2311,13 +2311,25 @@ local ZA = { next = {}, tick = 0, plays = 0, logged = 0, sndErr = false, last = 
 -- 1 + (flip * 500 + montage index) / 1e6. Joiners play exactly that montage
 -- when the value changes. (A 0.05 % root-motion scale change does nothing
 -- visible on the host.)
+-- Attack montage list: AttackMontage (array of montages) until the 2026-11
+-- update, now AttackMontages (array of Struct_AnimPossibility {Animation, Possibility}).
+local ZA_ANIM = "Animation_4_150B78944C0D717AB760698360B2BAE9"
+local function zaList(z)
+    local arr = safe(function() local a = z.AttackMontages; if a and a:GetArrayNum() > 0 then return a end end, nil)
+    if arr then return arr, true end
+    return safe(function() return z.AttackMontage end, nil), false
+end
 local function zaMontage(z, i)   -- i is 1-based
-    local arr = safe(function() return z.AttackMontage end, nil)
+    local arr, structs = zaList(z)
     local n = arr and safe(function() return arr:GetArrayNum() end, 0) or 0
     if i < 1 or i > n then return nil, n end
     local e = safe(function() return arr[i] end, nil)
     local m = e
-    if not (m and safe(function() return m:IsValid() end, false)) then m = safe(function() return e:get() end, nil) end
+    if structs then
+        m = safe(function() return e[ZA_ANIM] end, nil)
+    elseif not (m and safe(function() return m:IsValid() end, false)) then
+        m = safe(function() return e:get() end, nil)
+    end
     if m and safe(function() return m:IsValid() end, false) then return m, n end
     return nil, n
 end
@@ -2385,6 +2397,9 @@ local function zombieSwingMirror()
             if key then
                 seen[key] = true
                 -- client copy never deals damage; the host's copy does that
+                -- (AttackDamage since the 2026-11 update, DamageToDo before)
+                local dmgv = safe(function() return z.AttackDamage end, nil)
+                if type(dmgv) == "number" and dmgv ~= 0 then pcall(function() z.AttackDamage = 0 end) end
                 if safe(function() return z.DamageToDo end, 0) ~= 0 then
                     pcall(function() z.DamageToDo = 0 end)
                     pcall(function() z.DamageMultiplier = 0 end)
@@ -2449,15 +2464,11 @@ local function zombieSwingMirror()
                             ZA.rm[key] = true
                             pcall(function() anim.RootMotionMode = 1 end)   -- IgnoreRootMotion
                         end
-                        local arr = safe(function() return z.AttackMontage end, nil)
-                        local n = arr and safe(function() return arr:GetArrayNum() end, 0) or 0
+                        local _, n = zaMontage(z, 0)
                         if n == 0 and not ZA.nErr then ZA.nErr = true; log("ZA: zombie has no AttackMontage entries on this machine") end
                         if n > 0 then
-                            local e = safe(function() return arr[math.random(1, n)] end, nil)
-                            local m = e
-                            if not (m and safe(function() return m:IsValid() end, false)) then
-                                m = safe(function() return e:get() end, nil)
-                            end
+                            local e = n
+                            local m = zaMontage(z, math.random(1, n))
                             if not (m and safe(function() return m:IsValid() end, false)) and not ZA.mErr then
                                 ZA.mErr = true
                                 log(("ZA: couldn't read an attack montage (n=%d, elem=%s)"):format(n, type(e)))

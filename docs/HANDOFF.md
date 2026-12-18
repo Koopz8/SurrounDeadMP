@@ -757,3 +757,11 @@ FindAllOf, skip the Default__), and Jig's `LoadJigComponent` reads FROM it.
   next to the joiner and having the JOINER pick it up; picking up for it on
   the host (`OnServerExecuteInteract`) doesn't add anything.
 - `lua` file command env now has `gameLoop`.
+- **Zombie swings on joiners broke with the 2026-11 update**: `AttackMontage`
+  (array of montages) became `AttackMontages` (array of
+  `Struct_AnimPossibility {Animation_4_..., Possibility_5_...}`, weighted pick in
+  the new `PlayAttackMontage`), so joiners saw zombies stand next to them doing
+  nothing while the host saw them attack. `zaList`/`zaMontage` read both
+  layouts. Client copies also zero the new `AttackDamage`. Walking/running was
+  fine on both sides (velocity + AnimBP `Speed` replicate). zombietest: 14 of 14
+  host swings mirrored.
