@@ -91,13 +91,18 @@ Use two real copies (tools\playtest.bat without -sdmpplaytest, or two PCs).
    rejoin.
 4. Joiner talks to the settlement officer (needs 2,500 cash for intel). The
    bounty should show for both players.
-5. Joiner with a gas can uses a power generator. The host should see it
-   turn on too (and whatever it powers).
+5. Generators, both ways. Host turns on a power generator (needs gas and
+   the police generator key) or a lab generator: within about 10 seconds the
+   joiner should hear it and see the lights (lab: the lights and the sliding
+   doors). Then the other way: the joiner turns one on and the host sees it.
 6. Joiner picks a lockpick safe (needs lockpicks) and opens a tool locker
    (needs the tool). The loot window should show items, and the host should
    see the container as already searched.
-7. The ice-cream truck trader drives around: check it's in the same place on
-   both screens (it wasn't in one test).
+7. Ice-cream truck: find it on the host's map and check it stands in the same
+   place on the joiner's screen (each PC used to put it somewhere else). Then
+   the joiner talks to it and buys something.
+8. Sleeping: the joiner lies down in a sleeping bag. Note what happens to the
+   time on both screens, and whether the joiner wakes up normally.
 
 ## Report back
 
