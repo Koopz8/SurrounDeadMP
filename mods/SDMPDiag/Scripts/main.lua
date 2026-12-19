@@ -5019,6 +5019,94 @@ end
 --     passed down to the joiner, riding on Client_UpdateOxygenUI with a
 --     value no real oxygen level can have; the joiner adds it to its own
 --     skills and puts its oxygen bar back.
+-- World objects that aren't replicated, shown the host's way on joiners.
+-- Rides the same oxygen carrier as the XP below (k = WS.K0 + slot, value
+-- 0..999999; unreliable, so the host resends every 10 s).
+--  * The ice-cream truck (BP_ShakesConesTrader_C) is spawned at runtime by
+--    each machine on its own, at a random spot: it stood somewhere else on the
+--    joiner, and since the host finds the NPC a joiner talks to by where the
+--    joiner saw it, talking to it failed. Slots 0..3 = X, Y, Z, yaw; the
+--    joiner moves its truck to the host's spot.
+--  * Generators run Event_TurnOn only on the machine that pressed F, so the
+--    lights/doors/sound stayed off on the joiner when the host (or the host
+--    for a joiner) turned one on. Slot 4 = a bit per generator that's on; the
+--    joiner runs its own copy's Event_TurnOn.
+local WS = { K0 = 91, OFF = 500000, got = {}, moved = 0, gensOn = 0, sent = 0, lastSend = -100 }
+WS.TRUCK = "BP_ShakesConesTrader_C"
+WS.GENS = { "BP_PowerGenerator_C", "BP_LaboratoryGenerator_C" }
+-- generators in a fixed order both machines agree on (level-placed: same names)
+WS.genList = function()
+    local list = {}
+    for _, cn in ipairs(WS.GENS) do
+        for _, g in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            if dnValid(g) then list[#list + 1] = { g = g, n = safe(function() return g:GetFName():ToString() end, "") or "" } end
+        end
+    end
+    table.sort(list, function(a, b) return a.n < b.n end)
+    return list
+end
+WS.enc = function(v) return math.max(0, math.min(999999, math.floor(v + 0.5) + WS.OFF)) end
+-- host: every 10 s, tell each joiner where the truck is and which generators are on
+WS.hostSend = function()
+    if not dnIsHost() then return end
+    local now = os.clock()
+    if now - WS.lastSend < 10 then return end
+    WS.lastSend = now
+    local vals = {}
+    local t = (safe(function() return FindAllOf(WS.TRUCK) end, nil) or {})[1]
+    if dnValid(t) then
+        local l = safe(function() return t:K2_GetActorLocation() end, nil)
+        local r = safe(function() return t:K2_GetActorRotation() end, nil)
+        if l and r then vals = { WS.enc(l.X), WS.enc(l.Y), WS.enc(l.Z), WS.enc(r.Yaw * 100) } end
+    end
+    local mask = 0
+    for i, e in ipairs(WS.genList()) do
+        if i <= 19 and safe(function() return e.g["TurnedOn?"] end, false) == true then mask = mask | (1 << (i - 1)) end
+    end
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        if dnValid(p) and safe(function() return p:IsLocallyControlled() end, true) == false then
+            for s, v in ipairs(vals) do
+                pcall(function() p:Client_UpdateOxygenUI(PK.OXY - ((WS.K0 + s - 1) * 1000000 + v)) end)
+            end
+            if mask ~= 0 then pcall(function() p:Client_UpdateOxygenUI(PK.OXY - ((WS.K0 + 4) * 1000000 + mask)) end) end
+            WS.sent = WS.sent + 1
+        end
+    end
+    if WS.sent == 1 then log(("WS: sent joiners the truck spot (%s) and generator mask %d"):format(#vals > 0 and "yes" or "no truck", mask)) end
+end
+-- joiner: one slot arrived
+WS.rx = function(slot, v)
+    if slot <= 3 then
+        WS.got[slot] = v - WS.OFF
+        if slot == 3 and WS.got[0] and WS.got[1] and WS.got[2] then
+            local t = (safe(function() return FindAllOf(WS.TRUCK) end, nil) or {})[1]
+            if not dnValid(t) then return end
+            local l = safe(function() return t:K2_GetActorLocation() end, nil)
+            local x, y, z = WS.got[0], WS.got[1], WS.got[2]
+            if l and (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2 < 50 * 50 then return end
+            local ok = pcall(function()
+                t:K2_SetActorLocationAndRotation({ X = x, Y = y, Z = z }, { Pitch = 0, Yaw = WS.got[3] / 100.0, Roll = 0 }, false, {}, true)
+            end)
+            WS.moved = WS.moved + 1
+            log(("WS: moved my ice-cream truck to the host's spot %d,%d,%d (was %s) -> %s"):format(x, y, z,
+                l and ("%.0f,%.0f"):format(l.X, l.Y) or "?", tostring(ok)))
+        end
+    elseif slot == 4 then
+        local pc = dnLocalPC()
+        local me = pc and safe(function() return pc.Pawn end, nil)
+        for i, e in ipairs(WS.genList()) do
+            if (v >> (i - 1)) & 1 == 1 and safe(function() return e.g["TurnedOn?"] end, true) == false then
+                -- the power generator checks its key/gas on the pressing machine;
+                -- the host already did that
+                pcall(function() if zaHas(e.g, "GasAdded?") then e.g["GasAdded?"] = true; e.g["ItemUsed?"] = true end end)
+                local ok = pcall(function() e.g:Event_TurnOn(me) end)
+                WS.gensOn = WS.gensOn + 1
+                log(("WS: host's %s is on, turned mine on -> %s (now %s)"):format(className(e.g), tostring(ok),
+                    tostring(safe(function() return e.g["TurnedOn?"] end, "?"))))
+            end
+        end
+    end
+end
 PK = { on = false, idx = {}, ctx = {}, sent = {}, maskSent = nil, pend = {}, applied = 0, redir = 0, xpSent = 0, xpGot = 0 }
 BD.PK_SKILL, BD.PK_TREE = 0x53445053, 0x53445454
 PK.XP = { "Fitness", "Strength", "Toughness", "Sneaking", "FirstAid", "Marksmanship", "Reloading", "Thief", "Fishing", "Scavenging" }
@@ -5151,6 +5239,7 @@ PK.hook = function()
         local k = math.floor(n / 1000000)
         local xp = (n - k * 1000000) / 1000
         if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
+        if k >= WS.K0 and k <= WS.K0 + 4 then pcall(WS.rx, k - WS.K0, n - k * 1000000) end
         local sk = PK.XP[k]
         local comp = sk and PK.compOf(safe(function() return me.Controller end, nil) or dnLocalPC(), "PassiveSkillsComponent_C")
         if comp then
@@ -5286,7 +5375,7 @@ PK.rx = function(who, u)
         if #ch > 0 then log("PERK: joiner's skill tree on the host: " .. table.concat(ch, " ")) end
     end
 end
-gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook); pcall(BD.NPC.openHook) end)
+gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook); pcall(BD.NPC.openHook); pcall(WS.hostSend) end)
 gameLoop(3000, function() pcall(PK.send) end)
 
 -- Crafting trace (cheap, crafting is rare): the Jig inventory already does

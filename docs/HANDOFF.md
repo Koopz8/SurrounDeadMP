@@ -1022,3 +1022,32 @@ Not replicated: sleeping bag, generators, tool lockers, locked doors (DR).
   downed the joiner again right after the revive (test timing). Two reruns
   passed.
 - Probe env now also has `PK` and `DN`.
+
+## Ice-cream truck and generators on the joiner (2026-12-18, 9900K)
+
+- **Ice-cream truck.** `BP_ShakesConesTrader_C` (a `BP_TraderMaster_C`) is not
+  level-placed: each machine spawns it at runtime in PersistentLevel at its own
+  random spot (seen host -29048,-6390 vs joiner 140643,116749). The host finds
+  the NPC a joiner talks to within 600 units of where the joiner saw it
+  (`NPC.rx`), so talking to the truck as a joiner failed.
+- **Generators.** Level-placed (`BP_LaboratoryGenerator_C_1/_2`,
+  `BP_PowerGenerator_C_1`), same names on both machines, not replicated.
+  `Event_TurnOn(Interactor)` works on the joiner's own copy: lab generator
+  turns on its 15 light switches and 4 sliding doors and the sound. The power
+  generator needs `GasAdded?` and `ItemUsed?` set first (it checks the gas and
+  the police generator key on the pressing machine).
+- **Fix (`WS`, above `PK = {`).** The host sends each joiner, every 10 s, on
+  the oxygen carrier (k = 91..95): truck X, Y, Z, yaw*100 (offset 500000) and a
+  bit mask of generators that are on (sorted by object name). The joiner moves
+  its truck with `K2_SetActorLocationAndRotation` when it is more than 50 units
+  off, and runs `Event_TurnOn` on any generator that's on at the host but off
+  here. Turning off isn't synced (the game has no off for the power one).
+- Checked live: the joiner's truck was moved back to the host's spot within
+  10 s after a probe moved it away; a lab generator the host turned on came on
+  for the joiner 8 s later. `skills` and `quest` (same carrier) still pass.
+- Suite on this PC needs a survival save: with none, the game starts in the
+  tutorial and every test times out at the menu.
+- Suite here (first run on the 9900K): 10/12. `pick` failed once (the joiner's
+  pickup came back `CLIENT_AddStackActorResponse(false)`; the fresh joiner has
+  no backpack) then had nothing to drop. `build` passes but the joiner crashes
+  in UE4SS when it quits right after the result (same address both runs).
