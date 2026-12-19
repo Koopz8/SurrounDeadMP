@@ -7357,7 +7357,10 @@ do
             local n = countNear("Buildable_Campfire_C", l, 1500)
             alog(("BUILD RESULT joiner placed a campfire: near the joiner on the host %d -> %d (info from joiner %d, spawn requests %d) -> %s")
                 :format(z.n0 or -1, n, CS.BD.rx, CS.BD.built, n > (z.n0 or 0) and "PASS" or "FAIL"))
-        elseif z.t == 18 then
+        elseif z.t >= 18 and not z.done and ((fread("sdmp_phase.txt") or ""):find("build2") or z.t >= 40) then
+            -- wait for the joiner's own check first: quitting while its delayed
+            -- check was still pending crashed the joiner in UE4SS
+            z.done = true
             alog("BUILD done")
             fwrite("sdmp_done.txt", "1")
         end
@@ -7383,8 +7386,10 @@ do
             alog(("BUILD(client): Svr_SpawnBuild -> %s %s"):format(tostring(ok2), tostring(err2 or ""):sub(1, 100)))
             gameDelay(500, function() pcall(function() comp:Event_StopBuildMode() end) end)
             gameDelay(5000, function()
-                local n = countNear("Buildable_Campfire_C", me:K2_GetActorLocation(), 1500)
-                alog(("BUILD(client): campfires near me on the joiner's screen: %d"):format(n))
+                local p = myPawn()
+                local l = dnValid(p) and safe(function() return p:K2_GetActorLocation() end, nil)
+                alog(("BUILD(client): campfires near me on the joiner's screen: %d"):format(l and countNear("Buildable_Campfire_C", l, 1500) or -1))
+                fwrite("sdmp_phase.txt", "build2")
             end)
         end)
     end
