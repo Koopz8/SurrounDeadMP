@@ -5830,6 +5830,24 @@ PJ.load = function(p, id)
     log(("PJ: load into %s: items %d -> %d right after (save says %s) %s"):format(id, before, (PJ.itemCount(p)), tostring(m.items), why or ""))
     return ok, why
 end
+-- A first-time joiner's body comes with nothing on: the game only dresses
+-- the host's own character on New Game (SetStartingItems does nothing for a
+-- joiner). With no clothes they have no pockets, so every pick-up is refused.
+-- Put the host's starting clothes straight into their clothing slots.
+PJ.KIT = { { 5, "Torso/DA_OrangeShirt.DA_OrangeShirt" }, { 7, "Legs/DA_BlackHeavyJeans.DA_BlackHeavyJeans" }, { 8, "Feet/DA_Boots1.DA_Boots1" } }
+PJ.giveKit = function(p)
+    local jig = safe(function() return p.BP_JigMultiplayer end, nil)
+    local _, nc = PJ.itemCount(p)
+    if not dnValid(jig) or nc < 8 then return 0 end
+    local got = 0
+    for _, k in ipairs(PJ.KIT) do
+        local items = safe(function() return jig.MainJigContainers[k[1]]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"] end, nil)
+        local free = items and safe(function() return #items end, 1) == 0
+        local da = free and safe(function() return StaticFindObject("/Game/Inventory/Items/DataAssets/Equipment/Clothing/" .. k[2]) end, nil)
+        if dnValid(da) and pcall(function() jig:Generate_AddNewItemToContainer(jig.MainContainersIDs[k[1]], da, 1, {}, {}) end) then got = got + 1 end
+    end
+    return got
+end
 -- host, once a second
 PJ.hostTick = function()
     if not dnCoop() then return end
@@ -5856,14 +5874,14 @@ PJ.hostTick = function()
                     -- a respawn after death starts over
                     st.pawn, st.ready, st.lastSave = addr, false, now
                     if st.died and not PJ.testReconnect then
-                        st.died = false; st.ready = true
+                        st.died = false; st.ready = true; st.kitAt = now + 8
                         log("PJ: " .. id .. " respawned after dying - starting fresh")
                     elseif PJ.readMeta(id) then
                         st.died = false
                         st.loadAt = now + 8   -- let the game set the new body's inventory up first
                         st.tries = 0
                     else
-                        st.ready = true
+                        st.ready = true; st.kitAt = now + 8
                         log("PJ: " .. id .. " has no save yet")
                     end
                 elseif st.loadAt and now >= st.loadAt then
@@ -5881,6 +5899,19 @@ PJ.hostTick = function()
                     st.readyAt, st.ready = nil, true
                     log(("PJ: %s now has %d items (save had %s)"):format(id, have, tostring(st.want)))
                     if have > 1 then pcall(dnNotify, "Welcome back - your things were restored", p) end
+                elseif st.kitAt and now >= st.kitAt then
+                    local _, nc = PJ.itemCount(p)
+                    if nc < 8 and now < st.kitAt + 20 then goto continue end   -- inventory not built yet
+                    st.kitAt = nil
+                    local got = PJ.giveKit(p)
+                    log(("PJ: gave %s the starting clothes: %d of %d"):format(id, got, #PJ.KIT))
+                    -- the clothes are in their slots now but not on the body: a save
+                    -- and load runs the game's own equip, which puts them on
+                    if got > 0 then
+                        local ok = PJ.save(p, id)
+                        if ok then pcall(PJ.load, p, id) end
+                        st.lastSave = now
+                    end
                 elseif st.ready and not DN.isDown(p) and now - (st.lastSave or 0) >= 30 then
                     st.lastSave = now
                     local ok, why, items = PJ.save(p, id)
@@ -8336,7 +8367,9 @@ do
             local n = PJ.itemCount(cp)
             local dl = dnValid(z.dk) and safe(function() return z.dk:K2_GetActorLocation() end, nil)
             local cl0 = cp:K2_GetActorLocation()
-            local left = dl and not safe(function() return z.dk.bHidden end, true) and (dl.X - cl0.X)^2 + (dl.Y - cl0.Y)^2 < 5000 * 5000
+            -- a picked-up weapon is worn on the body, so it stays visible but attached
+            local worn = dnValid(z.dk) and dnValid(safe(function() return z.dk:GetAttachParentActor() end, nil))
+            local left = dl and not worn and not safe(function() return z.dk.bHidden end, true) and (dl.X - cl0.X)^2 + (dl.Y - cl0.Y)^2 < 5000 * 5000
             alog(("PICK RESULT joiner picks it back up: joiner items %d -> %d, item on the host's ground after: %s -> %s"):format(
                 z.d1, n, left and A.pkState(z.dk) or "gone", (n > z.d1 and not left) and "PASS" or "FAIL"))
             -- now what the host's own pickup does to a really dropped item
@@ -8400,6 +8433,7 @@ do
             gameDelay(6000, function()
                 alog("PICK(client): +6s item: " .. A.pkState(pk))
                 local still = dnValid(pk) and not safe(function() return pk.bHidden end, true)
+                    and not dnValid(safe(function() return pk:GetAttachParentActor() end, nil))   -- a worn weapon stays visible
                 alog(("PICK RESULT(client) the item is gone from my screen after picking it up -> %s"):format(still and "FAIL" or "PASS"))
             end)
         elseif ph:find("^see:") and not A.pc3 then
