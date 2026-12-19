@@ -6605,6 +6605,10 @@ do
             end
             alog("PJ done")
             PJ.testReconnect = false
+            -- the joiner now carries copies of the host's items (same item ids),
+            -- which later tests must not inherit: stop saving it and forget its save
+            PJ.enabled = false
+            if z.id then os.remove(pjMetaPath(z.id)) end
             fwrite("sdmp_done.txt", "1")
             z.t = 1000
         end
@@ -6648,6 +6652,23 @@ do
     -- the host sees it on the joiner AND the joiner still sees it on itself a
     -- few seconds later (its own equip code used to empty the slot again).
     A.CL_ITEM = "/Game/Inventory/Items/Pickups/Equipment/Clothing/Torso/BP_BlackMilitaryJacketPickup.BP_BlackMilitaryJacketPickup_C"
+    -- true once the joiner's save (or starting clothes) is on this body. Tests
+    -- that change the joiner's things must wait for it: a load landing after
+    -- them replaced what they did. (Before the joiner has sent its id there is
+    -- nothing to go on, so that counts as not yet.)
+    A.settled = function(cp, pid)
+        if not PJ.enabled then return true end
+        local st = pid and PJ.st[pid]
+        return st and st.ready and st.pawn == safe(function() return cp:GetAddress() end, 0)
+            and not st.loadAt and not st.readyAt and not st.kitAt or false
+    end
+    -- the item (data asset name) in one of a player's main slots (5 = torso)
+    A.slotItem = function(p, i)
+        local items = safe(function() return p.BP_JigMultiplayer.MainJigContainers[i]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"] end, nil)
+        local it = items and safe(function() return #items end, 0) > 0 and (safe(function() return items[1]:get() end, nil) or items[1])
+        local d = it and safe(function() return it["ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7"]["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"] end, nil)
+        return dnValid(d) and (bdPath(d):match("([%w_]+)$")) or nil
+    end
     A.torsoMesh = function(p)
         local c = safe(function() return p.Clothing_Torso end, nil)
         local m = dnValid(c) and safe(function() return c:GetSkeletalMeshAsset() end, nil)
@@ -6660,8 +6681,24 @@ do
         z.ph = z.ph or "wait"
         if z.t == 2 then pcall(function() cp.bCanBeDamaged = false end) end
         local pid = PJ.idOf(cp)
-        local loaded = not PJ.enabled or not pid or (PJ.st[pid] and PJ.st[pid].ready)
-        if z.ph == "wait" and z.t >= 12 and (loaded or z.t >= 60) then
+        local loaded = A.settled(cp, pid)
+        if z.ph == "wait" and z.t >= 12 and (loaded or z.t >= 60) and not z.undressed then
+            -- a joiner now spawns in the starting shirt and jeans, and a picked-up
+            -- jacket goes into their pockets instead of on: take both off first
+            -- (drop them), so the jacket goes straight on like it does naked
+            z.undressed = true
+            local jig = cp.BP_JigMultiplayer
+            for _, slot in ipairs({ 5, 7 }) do
+                local name = A.slotItem(cp, slot)
+                if name then
+                    local ex = A.pkNames(cp); ex[name] = nil
+                    local u = A.pkUidOf(cp, ex)
+                    local ok = u and u.name == name and pcall(function() jig:SERVER_RequestDropItem(u.g, 1, jig) end)
+                    alog(("CL: took the joiner's %s off first -> %s"):format(name, tostring(ok)))
+                    z.dressAt = z.t + 4
+                end
+            end
+        elseif z.ph == "wait" and z.undressed and z.t >= (z.dressAt or 0) then
             z.m0 = A.torsoMesh(cp)
             A.GIVE_CLS = A.CL_ITEM
             local a = A.pkSpawn(cp, 0, 90, true)
@@ -6671,8 +6708,11 @@ do
             fwrite("sdmp_phase.txt", "cloth1")
         elseif z.ph == "given" and z.t == z.tp + 14 then
             local m = A.torsoMesh(cp)
+            local where = {}
+            for i = 1, 22 do local n = A.slotItem(cp, i); if n then where[#where + 1] = i .. "=" .. n end end
+            alog("CL: joiner's slots now: " .. table.concat(where, " "))
             alog(("CL RESULT host sees the joiner's jacket: torso %s -> %s -> %s"):format(z.m0, m,
-                m ~= "none" and "PASS" or "FAIL"))
+                m:find("Jacket") and "PASS" or "FAIL"))
             z.ph, z.tp = "end", z.t
         elseif z.ph == "end" and z.t == z.tp + 6 then
             alog("CL done")
@@ -6766,7 +6806,10 @@ do
         A.clc1 = true
         local me = myPawn()
         local m0 = A.torsoMesh(me)
-        local list = A.pkNear(me:K2_GetActorLocation(), 400)
+        local list = {}
+        for _, a in ipairs(A.pkNear(me:K2_GetActorLocation(), 400)) do
+            if className(a):find("Jacket") then list[#list + 1] = a end   -- not the shirt the host just dropped
+        end
         local tag = { TagName = FName("Jig.InteractOptions.Option1") }
         for i, a in ipairs(list) do
             gameDelay(i * 700, function()
@@ -6777,7 +6820,7 @@ do
         gameDelay(#list * 700 + 5000, function()
             local m = A.torsoMesh(me)
             alog(("CL RESULT(client) I still wear the jacket: torso %s -> %s -> %s"):format(m0, m,
-                m ~= "none" and "PASS" or "FAIL"))
+                m:find("Jacket") and "PASS" or "FAIL"))
         end)
     end
     A.wellClient = function()
@@ -6955,7 +6998,9 @@ do
                 alog(("LOOT: joiner is %.0f from the container (server view)"):format(math.sqrt((l.X-cl.X)^2 + (l.Y-cl.Y)^2 + (l.Z-cl.Z)^2)))
             end
             fwrite("sdmp_phase.txt", l and ("loot2:%.0f,%.0f,%.0f"):format(l.X, l.Y, l.Z) or "loot2")
-        elseif z.t == 31 then
+        elseif z.t >= 31 and not z.lootSaid and ((A.lootFromJoiner or 0) > 0 or z.t >= 38) then
+            -- (wait up to 15 s: the joiner can act a few seconds after the phase is written)
+            z.lootSaid = true
             -- A script can't fake the 4 s search hold, so loot never generates here
             -- (not for the host either). What it can check is the network half: the
             -- joiner's search request reaching the container on the host. The full
@@ -7988,7 +8033,7 @@ do
             pcall(function() cp.bCanBeDamaged = false end)   -- the joiner mustn't die mid-test
         end
         local pid = PJ.idOf(cp)
-        local loaded = not PJ.enabled or not pid or (PJ.st[pid] and PJ.st[pid].ready)
+        local loaded = A.settled(cp, pid)
         if z.ph == "wait" and z.t >= 12 and (loaded or z.t >= 60) then
             -- arm the joiner: the host stands next to it and drops its weapons and ammo.
             -- Only after the joiner's save has loaded - the load replaces whatever
@@ -8083,7 +8128,7 @@ do
         z.ph = z.ph or "wait"
         if z.t == 2 then pcall(function() cp.bCanBeDamaged = false end) end
         local pid = PJ.idOf(cp)
-        local loaded = not PJ.enabled or not pid or (PJ.st[pid] and PJ.st[pid].ready)
+        local loaded = A.settled(cp, pid)
         if z.ph == "wait" and z.t >= 12 and (loaded or z.t >= 60) then
             local cl = cp:K2_GetActorLocation()
             local best, bd = nil, 1e18
@@ -8096,7 +8141,8 @@ do
             end
             if not best then alog("VT: no vehicle loaded"); z.ph, z.tp = "end", z.t; return end
             local r = cp:GetActorRightVector()
-            local spot = { X = cl.X + r.X * 400, Y = cl.Y + r.Y * 400, Z = cl.Z + 60 }
+            local side = A.vhSide or -1   -- left: the right side of the current save spot is blocked
+            local spot = { X = cl.X + r.X * 400 * side, Y = cl.Y + r.Y * 400 * side, Z = cl.Z + 100 }
             pcall(function() best:K2_TeleportTo(spot, cp:K2_GetActorRotation()) end)
             z.v = best
             alog(("VT: parked %s (was %.0f away) beside the joiner"):format(className(best), math.sqrt(bd)))
@@ -8144,7 +8190,7 @@ do
         z.ph = z.ph or "wait"
         if z.t == 2 then pcall(function() cp.bCanBeDamaged = false end) end
         local pid = PJ.idOf(cp)
-        local loaded = not PJ.enabled or not pid or (PJ.st[pid] and PJ.st[pid].ready)
+        local loaded = A.settled(cp, pid)
         local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
         local hpc = safe(function() return hp.Controller end, nil)
         local jpc = safe(function() return cp.Controller end, nil)

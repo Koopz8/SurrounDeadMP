@@ -106,6 +106,11 @@ Use two real copies (tools\playtest.bat without -sdmpplaytest, or two PCs).
    partner; time keeps going. Then the joiner lies down: within a few seconds
    both screens go to morning (6:30) and both sleep screens close. Also try
    Don't sleep on one side, then lie down again.
+9. First join and stacking: a friend who has never joined before should spawn
+   in a shirt, jeans and boots on both screens. They pick up two of the same
+   thing (two rags, or ammo when they already carry some): the second should
+   stack onto the first, and the item should disappear from the ground on both
+   screens.
 
 ## Report back
 

@@ -1073,3 +1073,52 @@ Not replicated: sleeping bag, generators, tool lockers, locked doors (DR).
 - Checked live: host in bed alone for 8 s, time didn't move; joiner lay down,
   host slept, both skies at 6:51 3 s later and the joiner's screen closed.
   door / skills / quest still pass.
+
+## First-time joiner had no clothes (2026-12-18, 9900K)
+
+- A joiner with no save spawned naked: the game only dresses the host's own
+  character on New Game, and `SetStartingItems` does nothing for a joiner (with
+  or without `SpawnStartingItems?` / `NewGame?` set). No clothes means no
+  pockets, so every pick-up was refused (`CLIENT_AddStackActorResponse(false)`).
+  On the old PC the test joiner had a save, which is why nobody saw it.
+- Fix (`PJ.giveKit`): 8 s after a joiner with no save (or one who died) gets a
+  body, the host puts DA_OrangeShirt / DA_BlackHeavyJeans / DA_Boots1 into
+  clothing slots 5 / 7 / 8 with `Generate_AddNewItemToContainer(uid, da, 1, out, out)`,
+  filling only empty slots. That puts them in the inventory but not on the
+  body, so it then does a `PJ.save` + `PJ.load`; the load runs the game's own
+  equip and the clothes show on both screens.
+- `AddNewItemSomewhere` (10 params) drops clothes into container 22, not the
+  clothing slots. Reading `pawn.Clothing_Torso.SkeletalMesh` from a probe
+  crashes UE4SS v4; use `:GetSkeletalMeshAsset()`.
+- The pick test now counts a picked-up weapon worn on the body as picked up.
+- To test as a first-time joiner, delete
+  `ue4ss\Mods\SDMPDiag\sdmp_save_SDMP-<PC>-<user>.txt` first.
+
+## Joiner crash after the build test (2026-12-18, 9900K)
+
+- Test-only. The host wrote "done" while the joiner's 5 s delayed campfire
+  check was still queued; the joiner quit with it pending and crashed in UE4SS
+  (same address every time). Placing a campfire and then the host quitting,
+  by hand, did not crash. The host now waits for the joiner's `build2` phase.
+
+## Suite fixes (2026-12-18, 9900K)
+
+- **pick after persist:** persist points the joiner's save at the host's
+  inventory, so later tests had a joiner carrying copies of the host's items
+  with the *same item ids*; picking up the host's dropped rags onto that
+  cloned stack was refused (`CLIENT_AddStackActorResponse(false)`). Persist
+  now stops saving the joiner and deletes its save when it finishes.
+  Stacking a pick-up onto a stack the joiner really owns is NOT covered by any
+  test yet: it is on the hand playtest list.
+- **cloth (and well/skills/vehicle waits):** `A.settled(cp, pid)` replaces the
+  old "loaded" check, which counted "no id from the joiner yet" as loaded, so
+  the jacket went on before the save loaded and the load then wiped it.
+  Real-play side effect to know about: anything a joiner picks up in roughly
+  the first 10-15 s after spawning, before their save loads, is replaced by
+  the save.
+- **loot:** the host checked for the joiner's search request at a fixed tick,
+  sometimes a second before the joiner sent it. Now waits up to 15 s.
+- **vehicle:** the saved game now starts both players at a spot where the
+  joiner's right side is blocked; a car parked there barely moved (3-7 units).
+  It parks 400 to the left now (`A.vhSide`). All nearby trucks had fuel and
+  health, so it wasn't the car.
