@@ -1122,3 +1122,12 @@ Not replicated: sleeping bag, generators, tool lockers, locked doors (DR).
   joiner's right side is blocked; a car parked there barely moved (3-7 units).
   It parks 400 to the left now (`A.vhSide`). All nearby trucks had fuel and
   health, so it wasn't the car.
+
+## Early pick-ups kept across the save load (2026-12-19, 9900K)
+
+The host notes what a joiner's fresh body holds once all 22 containers exist
+(`PJ.base`, by pawn address). When the save loads, whatever the body gained
+since (`PJ.extras`, by item type and count) is added back on top with
+AddNewItemSomewhere 1.5 s after the load. Checked by hand: 2 rags picked up
+before the load were still there after it. Stacking: the pick test already
+picks rags onto the rags every fresh joiner starts with; it works, no crash.

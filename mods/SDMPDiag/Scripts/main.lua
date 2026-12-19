@@ -5848,6 +5848,48 @@ PJ.giveKit = function(p)
     end
     return got
 end
+-- A returning joiner's save loads a few seconds after their new body's
+-- inventory exists, and the load replaces that inventory. Anything they picked
+-- up in between was lost. So note what the body holds the moment its
+-- inventory first exists (the game's own default items, before any pick-up),
+-- and after the load add back whatever they gained since.
+PJ.base = {}
+PJ.contents = function(p)
+    local out = {}
+    local mc = safe(function() return p.BP_JigMultiplayer.MainJigContainers end, nil)
+    for i = 1, (mc and #mc or 0) do
+        local items = safe(function() return mc[i]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"] end, nil)
+        for k = 1, (items and #items or 0) do
+            local it = safe(function() return items[k]:get() end, nil) or items[k]
+            local info = safe(function() return it["ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7"] end, nil)
+            local d = info and safe(function() return info["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"] end, nil)
+            local c = info and safe(function() return info["Count_8_DD79AF2A46126A338C8DCCB4616D91CD"] end, 1) or 1
+            if dnValid(d) then out[#out + 1] = { path = bdPath(d), da = d, n = math.max(1, tonumber(c) or 1) } end
+        end
+    end
+    return out
+end
+-- items in now that weren't in base (by item type and count)
+PJ.extras = function(now, base)
+    local left = {}
+    for _, b in ipairs(base) do left[b.path] = (left[b.path] or 0) + b.n end
+    local out = {}
+    for _, it in ipairs(now) do
+        local have = left[it.path] or 0
+        local take = math.min(have, it.n)
+        left[it.path] = have - take
+        if it.n > take then out[#out + 1] = { path = it.path, da = it.da, n = it.n - take } end
+    end
+    return out
+end
+PJ.giveBack = function(p, list)
+    local jig = safe(function() return p.BP_JigMultiplayer end, nil)
+    local got = 0
+    for _, it in ipairs(list) do
+        if dnValid(jig) and dnValid(it.da) and pcall(function() jig:AddNewItemSomewhere(it.da, it.n, nil, 0, true, FName("None"), {}, {}, {}, {}) end) then got = got + 1 end
+    end
+    return got
+end
 -- host, once a second
 PJ.hostTick = function()
     if not dnCoop() then return end
@@ -5855,6 +5897,8 @@ PJ.hostTick = function()
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
         if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true)
            and dnValid(safe(function() return p.Controller end, nil)) then
+            local a0 = p:GetAddress()
+            if not PJ.base[a0] and select(2, PJ.itemCount(p)) >= 8 then PJ.base[a0] = PJ.contents(p) end
             local id, ver = PJ.idOf(p)
             if id then
                 local st = PJ.st[id] or {}
@@ -5889,7 +5933,16 @@ PJ.hostTick = function()
                     local _, nc = PJ.itemCount(p)
                     if nc < 1 and now < st.loadAt + 20 then goto continue end   -- inventory not built yet
                     st.loadAt = nil
+                    local extra = PJ.extras(PJ.contents(p), PJ.base[addr] or {})
                     local ok, why = PJ.load(p, id)
+                    if #extra > 0 then
+                        -- picked up before the save loaded: add it back on top
+                        gameDelay(1500, function()
+                            local names = {}
+                            for _, it in ipairs(extra) do names[#names + 1] = (it.path:match("([%w_]+)$") or "?") .. "x" .. it.n end
+                            log(("PJ: gave %s back %d thing(s) picked up before the load: %s"):format(id, PJ.giveBack(p, extra), table.concat(names, ", ")))
+                        end)
+                    end
                     log(("PJ: loaded %s's save -> %s %s"):format(id, tostring(ok), tostring(why or "")))
                     st.readyAt = now + 4
                     st.want = tonumber(m.items)
