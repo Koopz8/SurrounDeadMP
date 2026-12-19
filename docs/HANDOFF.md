@@ -1131,3 +1131,12 @@ since (`PJ.extras`, by item type and count) is added back on top with
 AddNewItemSomewhere 1.5 s after the load. Checked by hand: 2 rags picked up
 before the load were still there after it. Stacking: the pick test already
 picks rags onto the rags every fresh joiner starts with; it works, no crash.
+
+## 0.1.7-beta released (2026-12-19)
+
+First public build. Nexus: https://www.nexusmods.com/surroundead/mods/220
+(author koopzy, tagged AI-Generated content + media, mod manager download
+off since the zip extracts into Binaries\Win64). Discord: release post plus
+a separate @SurrounDead ping in Koop's Mods #surroundead-releases. Not yet
+played by two people on two PCs; the Discord/Nexus bug reports are the
+playtest now.

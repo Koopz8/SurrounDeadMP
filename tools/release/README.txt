@@ -1,4 +1,4 @@
-SurrounDead Co-op  -  v0.1.1-beta
+SurrounDead Co-op  -  v0.1.7-beta
 ===================================
 
 Two-player co-op for SurrounDead. One player hosts their save, a friend
@@ -41,27 +41,35 @@ Joiner:
 WHAT WORKS
 ----------
   - Both players in the same world, zombies chase and hurt both, and the
-    joiner sees the same zombie attacks the host does
+    joiner sees the same zombie attacks the host does (crawlers too)
   - Downed instead of dead: stand or crouch next to your downed partner for
     5 seconds to revive them. 60 seconds to bleed out. If both of you go
     down, it's game over for real.
   - A joiner who dies respawns next to the host after 10 seconds
   - Time of day and weather match for both players
+  - Sleeping: time only skips to morning once both players are in bed
   - Clothing and gear show up on the other player
   - Doors opened by either player open for both
   - Both players can drink from wells
-  - Both players can search loot containers and take what's inside
+  - Both players can search loot containers, pick up items off the ground,
+    open lockpick safes and tool lockers
   - Both players can build, and both see what the other built
+  - Both players can drive vehicles
+  - Joiners can talk to traders and quest givers and use their own shop
+  - World quests start for both players, and quest rewards reach both
+  - Generators either player turns on are on for both
+  - The co-op tutorial: the host starts the tutorial, the joiner joins it
   - Friendly fire is off (friendly_fire=true in config.txt to turn it on)
   - The host's game keeps the joiner's character (inventory, clothes,
-    health) for next time. If the joiner dies, they start fresh, same as
-    single player.
+    health) for next time. A first-time joiner starts in a shirt, jeans and
+    boots. If the joiner dies, they start fresh, same as single player.
 
 
 KNOWN ISSUES
 ------------
   - Some movement stutter on the joiner's side. Lower graphics settings help.
-  - Picking items up off the ground hasn't been tested with two players yet.
+  - Everything above has been tested on one PC running two copies of the
+    game, not yet by two people on two PCs. Please report what breaks.
   - The joiner's character lives in the host's game, so it only comes back
     when joining that same host. Joining needs the host's IP, no Steam
     invites yet.

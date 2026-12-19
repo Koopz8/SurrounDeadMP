@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.6-beta"
+local SDMP_VERSION = "0.1.7-beta"
 
 local UEHelpers = require("UEHelpers")
 
