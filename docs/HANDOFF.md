@@ -1051,3 +1051,25 @@ Not replicated: sleeping bag, generators, tool lockers, locked doors (DR).
   pickup came back `CLIENT_AddStackActorResponse(false)`; the fresh joiner has
   no backpack) then had nothing to drop. `build` passes but the joiner crashes
   in UE4SS when it quits right after the result (same address both runs).
+
+## Sleeping together (2026-12-18, 9900K)
+
+- A sleeping bag (`BP_SleepingBag_C`, `BedComponent_C`) runs
+  `GoToBed(SleepTime=1930, WakeupTime=630)` on the presser's machine only. It
+  shows `SleepingUI_C` (Sleep / Don't sleep). Sleep
+  (`BndEvt__Button_60_..._OnButtonClickedEvent`, callable from Lua without a
+  crash) fast-forwards that machine's sky to 6:30 in about 2 s, then `Exit`
+  closes the screen. A joiner's sky follows the host's, so a joiner's sleep
+  snapped straight back.
+- Mason's call: time only moves when both players sleep. `SL` (above
+  `PK = {`): in co-op, lying down hides the Sleep button and shows "Waiting
+  for your partner to lie down too...". A joiner tells the host (`BD.SLEEP`, B
+  = 1 in bed / 0 got up, on `Exit`). When the host and every joiner are in bed
+  the host presses its own Sleep and, 3 s later, sends oxygen-carrier slot 5;
+  joiners call `Exit` on their sleep screen. Solo hosts are untouched.
+- The `GoToBed` post-hook never fired; a pre-hook plus 600 ms delay does.
+- `WS` and `SL` are globals: the main chunk hit Lua's 200-local limit
+  ("too many local variables").
+- Checked live: host in bed alone for 8 s, time didn't move; joiner lay down,
+  host slept, both skies at 6:51 3 s later and the joiner's screen closed.
+  door / skills / quest still pass.

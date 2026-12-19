@@ -4480,6 +4480,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.PICK then gameDelay(50, function() pcall(BD.pickedUp, who, u) end); return end
     if u.A == BD.DLG then gameDelay(50, function() pcall(BD.NPC.rx, who, u) end); return end
     if u.A == BD.OPEN then gameDelay(50, function() pcall(BD.NPC.openRx, who, u) end); return end
+    if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.PK_SKILL or u.A == BD.PK_TREE then
         local ok, err = pcall(PK.rx, who, u)
         if not ok then log("PK: " .. tostring(err):sub(1, 150)) end
@@ -5031,7 +5032,8 @@ end
 --    lights/doors/sound stayed off on the joiner when the host (or the host
 --    for a joiner) turned one on. Slot 4 = a bit per generator that's on; the
 --    joiner runs its own copy's Event_TurnOn.
-local WS = { K0 = 91, OFF = 500000, got = {}, moved = 0, gensOn = 0, sent = 0, lastSend = -100 }
+-- (WS and SL are globals: the main chunk is at Lua's 200-local limit)
+WS = { K0 = 91, OFF = 500000, got = {}, moved = 0, gensOn = 0, sent = 0, lastSend = -100 }
 WS.TRUCK = "BP_ShakesConesTrader_C"
 WS.GENS = { "BP_PowerGenerator_C", "BP_LaboratoryGenerator_C" }
 -- generators in a fixed order both machines agree on (level-placed: same names)
@@ -5091,6 +5093,8 @@ WS.rx = function(slot, v)
             log(("WS: moved my ice-cream truck to the host's spot %d,%d,%d (was %s) -> %s"):format(x, y, z,
                 l and ("%.0f,%.0f"):format(l.X, l.Y) or "?", tostring(ok)))
         end
+    elseif slot == 5 then
+        pcall(SL.wake)
     elseif slot == 4 then
         local pc = dnLocalPC()
         local me = pc and safe(function() return pc.Pawn end, nil)
@@ -5106,6 +5110,116 @@ WS.rx = function(slot, v)
             end
         end
     end
+end
+-- Sleeping together. A sleeping bag's F runs BedComponent.GoToBed on the
+-- presser's machine only, which shows SleepingUI (Sleep / Don't sleep); Sleep
+-- fast-forwards that machine's sky to the wake time (6:30) in ~2 s, then the
+-- UI's Exit runs. A joiner's sky follows the host's time, so a joiner's sleep
+-- snapped straight back. Now, in co-op, time only moves once everyone is in
+-- bed: lying down hides the Sleep button ("waiting for your partner");
+-- a joiner tells the host (BD.SLEEP, B = 1 in bed / 0 got up). When the host
+-- and every joiner are in bed, the host presses its own Sleep (the handler
+-- can be called from Lua, unlike most BndEvt events) and tells the joiners
+-- (oxygen carrier slot 5) to close their sleep screens once the sky reaches
+-- the morning. Don't sleep (Exit) gets that player up again.
+BD.SLEEP = 0x53445350
+SL = { UI = "/Game/UI/Widgets/Buildable/SleepingUI.SleepingUI_C", inBed = false, joiners = {}, going = false,
+    PRESS = "BndEvt__Button_60_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature" }
+SL.ui = function()
+    for _, w in ipairs(safe(function() return FindAllOf("SleepingUI_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w:IsInViewport() end, false) then return w end
+    end
+    return nil
+end
+-- other players in this session (host side)
+SL.others = function()
+    local t = {}
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        if dnValid(p) and safe(function() return p:IsLocallyControlled() end, true) == false then t[#t + 1] = p end
+    end
+    return t
+end
+SL.coop = function() return (not dnIsHost()) or #SL.others() > 0 end
+SL.waitText = function(w)
+    pcall(function() w.SleepButton:SetVisibility(1) end)   -- Collapsed
+    pcall(function() w.SleepingText:SetText(FText("Waiting for your partner to lie down too...")) end)
+end
+-- someone in this machine lay down (GoToBed ran and the sleep screen is up)
+SL.lay = function()
+    local w = SL.ui()
+    if not w or not SL.coop() then return end
+    SL.inBed = true
+    SL.waitText(w)
+    log("SL: I'm in bed, waiting for everyone")
+    if dnIsHost() then
+        SL.check()
+    else
+        local pc = dnLocalPC()
+        local me = pc and safe(function() return pc.Pawn end, nil)
+        local jig = dnValid(me) and safe(function() return me.BP_JigMultiplayer end, nil)
+        if dnValid(jig) then bdForward(me, jig, { A = BD.SLEEP, B = 1, C = 0, D = 0 }) end
+    end
+end
+-- this machine's sleep screen closed (Don't sleep, or the end of a real sleep)
+SL.up = function()
+    if not SL.inBed then return end
+    SL.inBed = false
+    if SL.going then return end
+    log("SL: I got up")
+    if not dnIsHost() then
+        local pc = dnLocalPC()
+        local me = pc and safe(function() return pc.Pawn end, nil)
+        local jig = dnValid(me) and safe(function() return me.BP_JigMultiplayer end, nil)
+        if dnValid(jig) then bdForward(me, jig, { A = BD.SLEEP, B = 0, C = 0, D = 0 }) end
+    end
+end
+-- host: a joiner lay down or got up
+BD.sleepRx = function(who, u)
+    SL.joiners[who:GetAddress()] = (u.B == 1) or nil
+    log(("SL: a joiner %s"):format(u.B == 1 and "is in bed" or "got up"))
+    SL.check()
+end
+-- host: everyone in bed? then sleep for real
+SL.check = function()
+    if not dnIsHost() or SL.going or not SL.inBed then return end
+    local others = SL.others()
+    if #others == 0 then return end
+    for _, p in ipairs(others) do
+        if not SL.joiners[p:GetAddress()] then return end
+    end
+    local w = SL.ui()
+    if not w then SL.inBed = false; return end
+    SL.going = true
+    local ok = pcall(function() w[SL.PRESS](w) end)
+    log("SL: everyone is in bed - sleeping -> " .. tostring(ok))
+    -- the sky reaches the morning in ~2 s; then wake the joiners
+    gameDelay(3000, function()
+        for _, p in ipairs(SL.others()) do
+            pcall(function() p:Client_UpdateOxygenUI(PK.OXY - ((WS.K0 + 5) * 1000000 + 1)) end)
+        end
+        SL.joiners = {}
+        SL.going = false
+        SL.inBed = false
+    end)
+end
+-- joiner: the host slept; close my sleep screen (the sky follows the host)
+SL.wake = function()
+    local w = SL.ui()
+    SL.going = true
+    if w then pcall(function() w:Exit() end) end
+    SL.going = false
+    SL.inBed = false
+    log("SL: the host woke us up -> " .. tostring(w ~= nil))
+end
+SL.hook = function()
+    if SL.hooked or not worldSettled() then return end
+    if not dnValid(StaticFindObject(SL.UI)) then pcall(LoadAsset, SL.UI:match("^(.-)%.")) end
+    if not dnValid(StaticFindObject(SL.UI)) then return end
+    local a = pcall(RegisterHook, "/Game/Blueprints/Components/BedComponent.BedComponent_C:GoToBed",
+        function() gameDelay(600, function() pcall(SL.lay) end) end)   -- the screen is up by then (post-hooks didn't fire here)
+    local b = pcall(RegisterHook, SL.UI .. ":Exit", function() pcall(SL.up) end)
+    SL.hooked = a and b
+    log(("SL: sleep hooks -> %s/%s"):format(tostring(a), tostring(b)))
 end
 PK = { on = false, idx = {}, ctx = {}, sent = {}, maskSent = nil, pend = {}, applied = 0, redir = 0, xpSent = 0, xpGot = 0 }
 BD.PK_SKILL, BD.PK_TREE = 0x53445053, 0x53445454
@@ -5239,7 +5353,7 @@ PK.hook = function()
         local k = math.floor(n / 1000000)
         local xp = (n - k * 1000000) / 1000
         if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
-        if k >= WS.K0 and k <= WS.K0 + 4 then pcall(WS.rx, k - WS.K0, n - k * 1000000) end
+        if k >= WS.K0 and k <= WS.K0 + 5 then pcall(WS.rx, k - WS.K0, n - k * 1000000) end
         local sk = PK.XP[k]
         local comp = sk and PK.compOf(safe(function() return me.Controller end, nil) or dnLocalPC(), "PassiveSkillsComponent_C")
         if comp then
@@ -5375,7 +5489,7 @@ PK.rx = function(who, u)
         if #ch > 0 then log("PERK: joiner's skill tree on the host: " .. table.concat(ch, " ")) end
     end
 end
-gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook); pcall(BD.NPC.openHook); pcall(WS.hostSend) end)
+gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook); pcall(BD.NPC.openHook); pcall(WS.hostSend); pcall(SL.hook) end)
 gameLoop(3000, function() pcall(PK.send) end)
 
 -- Crafting trace (cheap, crafting is rare): the Jig inventory already does

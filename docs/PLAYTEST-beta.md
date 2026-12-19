@@ -101,8 +101,11 @@ Use two real copies (tools\playtest.bat without -sdmpplaytest, or two PCs).
 7. Ice-cream truck: find it on the host's map and check it stands in the same
    place on the joiner's screen (each PC used to put it somewhere else). Then
    the joiner talks to it and buys something.
-8. Sleeping: the joiner lies down in a sleeping bag. Note what happens to the
-   time on both screens, and whether the joiner wakes up normally.
+8. Sleeping (at night, after 19:30): the host lies down in a sleeping bag.
+   The Sleep button should be gone and the screen says it's waiting for the
+   partner; time keeps going. Then the joiner lies down: within a few seconds
+   both screens go to morning (6:30) and both sleep screens close. Also try
+   Don't sleep on one side, then lie down again.
 
 ## Report back
 
