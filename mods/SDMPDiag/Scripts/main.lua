@@ -6740,6 +6740,22 @@ do
         local m = dnValid(c) and safe(function() return c:GetSkeletalMeshAsset() end, nil)
         return dnValid(m) and safe(function() return m:GetFName():ToString() end, "?") or "none"
     end
+    A.clDump = function(p, tag)
+        local mc = safe(function() return p.BP_JigMultiplayer.MainJigContainers end, nil)
+        local out = {}
+        for i = 1, (mc and #mc or 0) do
+            local items = safe(function() return mc[i]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"] end, nil)
+            for j = 1, (items and #items or 0) do
+                local it = safe(function() return items[j]:get() end, nil) or items[j]
+                local g = bdGuid(safe(function() return it["UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68"] end, nil) or {})
+                local d = safe(function() return it["ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7"]["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"] end, nil)
+                out[#out + 1] = ("%d:%s{%x,%x,%x,%x}"):format(i, dnValid(d) and bdPath(d):match("([%w_]+)$") or "?", g.A or 0, g.B or 0, g.C or 0, g.D or 0)
+            end
+        end
+        local fl = {}
+        for k, v in pairs(CS.FLAG) do fl[#fl + 1] = v .. "=" .. tostring(safe(function() return p[v] end, "?")) end
+        alog("CL dump " .. tag .. ": " .. table.concat(out, " ") .. " | " .. table.concat(fl, " "))
+    end
     A.clTick = function()
         local z = A.ztest
         z.t = z.t + 1
@@ -6752,7 +6768,7 @@ do
             -- a joiner now spawns in the starting shirt and jeans, and a picked-up
             -- jacket goes into their pockets instead of on: take both off first
             -- (drop them), so the jacket goes straight on like it does naked
-            z.undressed = true
+            z.undressed = true; pcall(A.clDump, cp, "before drop")
             local jig = cp.BP_JigMultiplayer
             for _, slot in ipairs({ 5, 7 }) do
                 local name = A.slotItem(cp, slot)
@@ -6765,6 +6781,7 @@ do
                 end
             end
         elseif z.ph == "wait" and z.undressed and z.t >= (z.dressAt or 0) then
+            pcall(A.clDump, cp, "after drop")
             z.m0 = A.torsoMesh(cp)
             A.GIVE_CLS = A.CL_ITEM
             local a = A.pkSpawn(cp, 0, 90, true)
@@ -6778,6 +6795,7 @@ do
             local where = {}
             for i = 1, 22 do local n = A.slotItem(cp, i); if n then where[#where + 1] = i .. "=" .. n end end
             alog("CL: joiner's slots now: " .. table.concat(where, " "))
+            pcall(A.clDump, cp, "after pickup")
             alog(("CL RESULT host sees the joiner's jacket: torso %s -> %s -> %s"):format(z.m0, m,
                 m:find("Jacket") and "PASS" or "FAIL"))
             z.ph, z.tp = "end", z.t
@@ -6873,6 +6891,7 @@ do
         A.clc1 = true
         local me = myPawn()
         local m0 = A.torsoMesh(me)
+        pcall(A.clDump, me, "joiner's own view before pickup")
         local list = {}
         for _, a in ipairs(A.pkNear(me:K2_GetActorLocation(), 400)) do
             if className(a):find("Jacket") then list[#list + 1] = a end   -- not the shirt the host just dropped
