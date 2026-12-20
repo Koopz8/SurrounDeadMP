@@ -1140,3 +1140,21 @@ off since the zip extracts into Binaries\Win64). Discord: release post plus
 a separate @SurrounDead ping in Koop's Mods #surroundead-releases. Not yet
 played by two people on two PCs; the Discord/Nexus bug reports are the
 playtest now.
+
+## F7 reload loop under Steam (2026-12-20, 0.1.8-beta)
+
+Mason's first real try of 0.1.7: F7 reloaded the main menu forever. Cause:
+when Steam starts the game (always, for players), the game's Steam
+networking is on (GameNetDriver = SteamSockets.SteamSocketsNetDriver,
+fallback IpNetDriver) and neither our IpNetDriver patch nor the stock
+SteamSockets driver can listen: the ?listen reload comes back with no net
+driver, and hostMapWatch (0.1.2) reopened it forever. Our tests never saw it
+because they start the exe directly, where Steam doesn't initialise.
+Reproduce: `steam.exe -applaunch 1645820 -sdmpplay=host -sdmpdev`.
+`-nosteam` in the Steam launch options fixes it (checked: hosting listens).
+0.1.8: startPlay refuses with an on-screen message telling the player to add
+-nosteam when A.steamUp() is true, and hostMapWatch gives up after reopening
+the same map twice. Note: games this app starts directly write to the Claude
+app's virtualised LocalAppData (Packages\Claude_...\LocalCache), so a
+Steam-started game here shows different saves; that's not -nosteam.
+Open: get IP or Steam-sockets hosting working without -nosteam.

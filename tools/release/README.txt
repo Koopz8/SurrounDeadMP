@@ -1,4 +1,4 @@
-SurrounDead Co-op  -  v0.1.7-beta
+SurrounDead Co-op  -  v0.1.8-beta
 ===================================
 
 Two-player co-op for SurrounDead. One player hosts their save, a friend
@@ -11,7 +11,11 @@ INSTALL (both players)
    Browse local files. Open  SurrounDead\Binaries\Win64
 2. Extract everything in this zip into that Win64 folder, so that
    dwmapi.dll sits next to SurrounDead-Win64-Shipping.exe.
-3. Start the game. The first start makes
+3. In Steam, right-click SurrounDead > Properties > General > Launch Options
+   and type  -nosteam
+   Since the November 2026 game update, Steam's own networking stops co-op
+   from connecting. -nosteam turns that off (the game still runs normally).
+4. Start the game. The first start makes
    Win64\ue4ss\Mods\SurrounDeadCoop\config.txt
 
 Both players need the same version of the mod.

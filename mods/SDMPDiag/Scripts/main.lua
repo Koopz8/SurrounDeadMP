@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.7-beta"
+local SDMP_VERSION = "0.1.8-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -2743,10 +2743,10 @@ DN.isDown = function(p)
     return k ~= nil and DN.down[k] ~= nil
 end
 
-local function dnNotify(txt, pawn)
+local function dnNotify(txt, pawn, secs)
     local ok = pcall(function()
         local gfl = StaticFindObject("/Game/Blueprints/GameFunctionLibrary.Default__GameFunctionLibrary_C")
-        gfl:CreateNotificationUI(FText(txt), nil, { R = 1.0, G = 0.35, B = 0.3, A = 1.0 }, 3.0, false, pawn)
+        gfl:CreateNotificationUI(FText(txt), nil, { R = 1.0, G = 0.35, B = 0.3, A = 1.0 }, secs or 3.0, false, pawn)
     end)
     if not ok and not DN.nErr then DN.nErr = true; log("DN: notification failed (" .. txt .. ")") end
 end
@@ -8798,7 +8798,19 @@ do
         A.mapT = 0
         A.hostWorld = wa
         local nd = safe(function() return w.NetDriver end, nil)
-        if dnValid(nd) then alog("map is now " .. name .. ", still listening"); return end
+        if dnValid(nd) then alog("map is now " .. name .. ", still listening"); A.mapTries = nil; return end
+        -- never loop: if reopening this map with ?listen already came back
+        -- without a net driver, listening is failing (port in use, firewall,
+        -- driver), and reopening again just reloads the game forever
+        A.mapTries = A.mapTries or {}
+        A.mapTries[name] = (A.mapTries[name] or 0) + 1
+        if A.mapTries[name] > 2 then
+            if A.mapTries[name] == 3 then
+                alog("FAIL: " .. name .. " still isn't listening after reopening it twice - giving up on hosting")
+                pcall(dnNotify, "Co-op: couldn't start hosting (is UDP port 7777 in use?). See sdmp_host.log", UEHelpers.GetPlayerController())
+            end
+            return
+        end
         alog("the game opened " .. name .. " without listening - opening it again for co-op")
         if not A.useSteam then pcall(setIpDriver) end
         A.worldAddr = worldAddr()
@@ -9596,6 +9608,17 @@ do
     local function startPlay(role, addr)
         A.startPlayCalled = true
         if A.looping then log("SDMP: co-op is already running (" .. tostring(A.role) .. ")"); return end
+        -- Since the November 2026 update the game turns on Steam networking
+        -- when Steam starts it, and then neither hosting nor joining can open a
+        -- connection (the host's listen reload comes back without a net driver).
+        -- Started with -nosteam it works. Say so instead of failing.
+        if safe(function() return A.steamUp() end, false) then
+            log("SDMP: Steam networking is on - co-op needs the game started with -nosteam")
+            A.nosteamMsg = "Co-op needs -nosteam: in Steam right-click SurrounDead > Properties > Launch Options, type -nosteam, then restart the game (both players)"
+            pcall(dnNotify, A.nosteamMsg, UEHelpers.GetPlayerController(), 12.0)
+            pcall(function() local f = io.open(modDir() .. "\\sdmp_" .. role .. ".log", "w"); if f then f:write(A.nosteamMsg .. "\n"); f:close() end end)
+            return
+        end
         A.role, A.play, A.auto, A.quit, A.test = role, true, false, false, nil
         A.joinAddr = addr
         if role == "host" then
