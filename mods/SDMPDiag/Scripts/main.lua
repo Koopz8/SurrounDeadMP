@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.8-beta"
+local SDMP_VERSION = "0.1.9-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -5792,7 +5792,11 @@ PJ.loadSlot = function(p, slot)
     local jig = safe(function() return p.BP_JigMultiplayer end, nil)
     local live = PJ.live()
     local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    -- LoadGameFromSlot on a slot that isn't there hands back a null object
+    -- that Lua still sees as a value; reading it crashed the host
+    if not safe(function() return GS:DoesSaveGameExist(slot, 0) end, false) then return false, "no save file " .. slot end
     local L = safe(function() return GS:LoadGameFromSlot(slot, 0) end, nil)
+    if not dnValid(L) then L = nil end
     if not (dnValid(jig) and live and L) then
         return false, ("missing: jig=%s live=%s slot=%s"):format(tostring(dnValid(jig)), tostring(live ~= nil), tostring(L ~= nil))
     end
@@ -5814,8 +5818,17 @@ PJ.save = function(p, id)
     if ok then pjWriteMeta(id, m) end
     return ok, why, m.items
 end
-PJ.load = function(p, id)
+-- the meta file (in the mod folder) and the save itself (in the game's save
+-- folder, which is a different one with and without Steam) can disagree
+PJ.hasSave = function(id)
     local m = PJ.readMeta(id)
+    if not m then return nil end
+    local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    if not safe(function() return GS:DoesSaveGameExist(m.slot or ("SDMP_" .. id), 0) end, false) then return nil end
+    return m
+end
+PJ.load = function(p, id)
+    local m = PJ.hasSave(id)
     if not m then return false, "no save" end
     local before = PJ.itemCount(p)
     local ok, why = PJ.loadSlot(p, m.slot or ("SDMP_" .. id))
@@ -5920,7 +5933,7 @@ PJ.hostTick = function()
                     if st.died and not PJ.testReconnect then
                         st.died = false; st.ready = true; st.kitAt = now + 8
                         log("PJ: " .. id .. " respawned after dying - starting fresh")
-                    elseif PJ.readMeta(id) then
+                    elseif PJ.hasSave(id) then
                         st.died = false
                         st.loadAt = now + 8   -- let the game set the new body's inventory up first
                         st.tries = 0
@@ -6755,7 +6768,8 @@ do
             z.m0 = A.torsoMesh(cp)
             A.GIVE_CLS = A.CL_ITEM
             local a = A.pkSpawn(cp, 0, 90, true)
-            alog(("CL: jacket next to the joiner -> %s; joiner's torso on the host before: %s"):format(tostring(dnValid(a)), z.m0))
+            alog(("CL: jacket next to the joiner -> %s; joiner's torso on the host before: %s (torso flag %s, slot 5 %s)"):format(tostring(dnValid(a)), z.m0,
+                tostring(safe(function() return cp["ClothingTorsoEquipped?"] end, "?")), tostring(A.slotItem(cp, 5))))
             z.ph, z.tp = "given", z.t
         elseif z.ph == "given" and z.t == z.tp + 2 then
             fwrite("sdmp_phase.txt", "cloth1")
@@ -8807,7 +8821,7 @@ do
         if A.mapTries[name] > 2 then
             if A.mapTries[name] == 3 then
                 alog("FAIL: " .. name .. " still isn't listening after reopening it twice - giving up on hosting")
-                pcall(dnNotify, "Co-op: couldn't start hosting (is UDP port 7777 in use?). See sdmp_host.log", UEHelpers.GetPlayerController())
+                pcall(dnNotify, "Co-op: couldn't start hosting. Restart the game and try again; if it still fails, add -nosteam to Steam's launch options, or check UDP port 7777 isn't in use", UEHelpers.GetPlayerController(), 12.0)
             end
             return
         end
@@ -9605,16 +9619,91 @@ do
     -- main menu console:
     --   host:   sdmp_host            then Continue / Load your save as usual
     --   joiner: sdmp_join <ip>       (or ip:port; default port 7777)
+    -- Since the November 2026 update, SurrounDead starts Steam networking
+    -- (OnlineSubsystemSteam + SteamSockets) when Steam launches it. That
+    -- replaces the default socket subsystem, so our IpNetDriver can't bind and
+    -- ?listen comes back with no net driver. [OnlineSubsystemSteam]
+    -- bUseSteamNetworking=False in the user Engine.ini turns it off (Steam
+    -- itself, achievements and the overlay stay on). Config is read at engine
+    -- start, so if we had to add it now, co-op works from the next start.
+    -- The game deletes that Engine.ini during startup, after the engine has
+    -- read it, so we can't tell from the file whether it was in effect: write
+    -- it on every Steam start, and keep a marker in our own folder that says
+    -- we've written it before (so it was there when this start read config).
+    -- Without Steam (-nosteam, or the exe started directly) the setting does
+    -- nothing, so leave the user's config as it was: take it out again (and
+    -- the marker) and don't write it.
+    A.steamNetIni = function()
+        local la = os.getenv("LOCALAPPDATA")
+        if not la then return nil end
+        return la .. "\\SurrounDead\\Saved\\Config\\Windows\\", "Engine.ini"
+    end
+    A.steamNetDecide = function()
+        if A.steamNetDone then return end
+        A.steamNetDone = true
+        local dir, name = A.steamNetIni()
+        if not dir then return end
+        local path = dir .. name
+        local mk = modDir() .. "\\sdmp_steamnet.txt"
+        local f = io.open(path, "r")
+        local txt = f and f:read("*a") or ""
+        if f then f:close() end
+        local sec = txt:match("%[OnlineSubsystemSteam%]([^%[]*)")
+        local hasKey = sec ~= nil and sec:lower():find("busesteamnetworking%s*=%s*false") ~= nil
+        local m = io.open(mk, "r")
+        local wroteBefore = m ~= nil
+        if m then m:close() end
+        local steamOn = safe(function() return A.steamUp() end, false)
+        local function save(t)
+            local w = io.open(path, "w")
+            if not w then os.execute('mkdir "' .. dir .. '" >nul 2>nul'); w = io.open(path, "w") end
+            if w then w:write(t); w:close(); return true end
+            return false
+        end
+        local function strip(t)
+            t = t:gsub("[Bb][Uu]se[Ss]team[Nn]etworking%s*=[^\n]*\n?", "")
+            t = t:gsub("%[OnlineSubsystemSteam%]%s*\n(%s*%[)", "%1")
+            t = t:gsub("%[OnlineSubsystemSteam%]%s*$", "")
+            return t
+        end
+        if not steamOn then
+            A.steamNetBlocked = false
+            if hasKey then
+                save(strip(txt))
+                log("SDMP: Steam isn't running - took the Steam networking setting back out of " .. path)
+            end
+            if wroteBefore then os.remove(mk) end
+            return
+        end
+        A.steamNetBlocked = not (hasKey or wroteBefore)
+        if hasKey then return end
+        local add = "[OnlineSubsystemSteam]\nbUseSteamNetworking=False\n"  -- text mode: \n becomes CRLF
+        local t = strip(txt)
+        if #t > 0 and not t:find("\n$") then t = t .. "\n" end
+        t = t .. (#t > 0 and "\n" or "") .. add
+        if save(t) then
+            if not wroteBefore then
+                local mw = io.open(mk, "w")
+                if mw then mw:write("Engine.ini [OnlineSubsystemSteam] bUseSteamNetworking=False written by the co-op mod\n"); mw:close() end
+                log("SDMP: turned off Steam networking in " .. path .. " (co-op works from the next start)")
+            end
+        else
+            log("SDMP: couldn't write " .. path .. " - co-op needs -nosteam in Steam's launch options")
+        end
+    end
+    -- SteamCore needs a moment after load to report whether Steam is up
+    gameDelay(20000, function() A.steamNetDecide() end)
+
     local function startPlay(role, addr)
         A.startPlayCalled = true
         if A.looping then log("SDMP: co-op is already running (" .. tostring(A.role) .. ")"); return end
-        -- Since the November 2026 update the game turns on Steam networking
-        -- when Steam starts it, and then neither hosting nor joining can open a
-        -- connection (the host's listen reload comes back without a net driver).
-        -- Started with -nosteam it works. Say so instead of failing.
-        if safe(function() return A.steamUp() end, false) then
-            log("SDMP: Steam networking is on - co-op needs the game started with -nosteam")
-            A.nosteamMsg = "Co-op needs -nosteam: in Steam right-click SurrounDead > Properties > Launch Options, type -nosteam, then restart the game (both players)"
+        -- Steam networking (on when Steam starts the game) stops the listen
+        -- server from opening. steamNetSetup() turns it off in the game's
+        -- user Engine.ini at load, which takes effect from the next start.
+        pcall(A.steamNetDecide)
+        if A.steamNetBlocked then
+            log("SDMP: Steam networking was on at start - co-op needs one restart")
+            A.nosteamMsg = "Co-op is set up now - restart the game once, then press " .. (role == "host" and "F7" or "F8") .. " again"
             pcall(dnNotify, A.nosteamMsg, UEHelpers.GetPlayerController(), 12.0)
             pcall(function() local f = io.open(modDir() .. "\\sdmp_" .. role .. ".log", "w"); if f then f:write(A.nosteamMsg .. "\n"); f:close() end end)
             return

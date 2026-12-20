@@ -1158,3 +1158,23 @@ the same map twice. Note: games this app starts directly write to the Claude
 app's virtualised LocalAppData (Packages\Claude_...\LocalCache), so a
 Steam-started game here shows different saves; that's not -nosteam.
 Open: get IP or Steam-sockets hosting working without -nosteam.
+
+## Co-op without -nosteam (0.1.9-beta)
+
+Root cause, confirmed: with Steam networking on ([OnlineSubsystemSteam]
+bUseSteamNetworking, default True in the game's config), SteamSockets takes
+over the default socket subsystem and the IpNetDriver can't listen.
+`bUseSteamNetworking=False` in the user Engine.ini
+(%LOCALAPPDATA%\SurrounDead\Saved\Config\Windows\Engine.ini) fixes it; Steam,
+the overlay and achievements still work. A.steamNetSetup() writes it at every
+mod load. The game deletes that file during startup after the engine reads it
+(seen with the real, Steam-started game), so a marker in the mod folder
+(sdmp_steamnet.txt) says we've written it before; without the marker,
+F7/F8 show "restart the game once". Tested: Steam-started host listens; host
+and joiner both with Steam on (steam_appid.txt next to the exe, removed
+afterwards) joined fine. A Steam-on host did not accept a Steam-off joiner (likely the
+unique net id types differ; reverse not tested), so both players need the
+same setup: players who added -nosteam for 0.1.8 should both keep it or both
+remove it.
+With Steam on the game uses a different save folder (Load list empty for
+saves made without Steam) - the game's behaviour, not ours.
