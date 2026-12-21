@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.10-beta"
+local SDMP_VERSION = "0.1.11-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -3148,6 +3148,32 @@ end
 -- co-op is running the host turns replication on for anything attached to a
 -- player; Unreal then sends the actor along with its attachment.
 CS.gearDone = CS.gearDone or {}
+-- Players must never drop out of each other's network range (150 m by
+-- default). When they did, the partner's character was deleted on the other
+-- screen and made again on the way back - and since clothes only travel by
+-- multicast, it came back undressed for good. Keep player characters, what
+-- they wear and the car they sit in relevant at any distance.
+CS.keepRelevant = function()
+    local function keep(a)
+        if dnValid(a) and safe(function() return a.bAlwaysRelevant end, true) == false then
+            pcall(function() a.bAlwaysRelevant = true end)
+            CS.kept = (CS.kept or 0) + 1
+            if CS.kept <= 12 then log("NET: " .. className(a) .. " now stays visible at any distance") end
+        end
+    end
+    for _, p in ipairs(livePlayers(10)) do
+        if dnValid(p) then
+            keep(p)
+            local list = {}
+            pcall(function() p.Children:ForEach(function(_, e) list[#list + 1] = e:get() end) end)
+            for _, a in ipairs(list) do
+                if dnValid(a) and className(a):find("Pickup") and dnValid(safe(function() return a:GetAttachParentActor() end, nil)) then keep(a) end
+            end
+            local car = safe(function() return p:GetAttachParentActor() end, nil)
+            if dnValid(car) then keep(car) end
+        end
+    end
+end
 local function gearReplicate()
     local n = 0
     for _, p in ipairs(livePlayers(10)) do
@@ -3230,6 +3256,7 @@ local function clothingSync()
     clothingDrain()
     CS.gt = (CS.gt or 0) + 1
     if CS.gt % 8 == 0 and dnCoop() then pcall(gearReplicate) end   -- every 2s
+    if CS.gt % 4 == 2 and dnCoop() then pcall(CS.keepRelevant) end -- every 1s
     if CS.gt % 8 == 4 and dnCoop() then pcall(groundReplicate) end -- every 2s, offset
     local now = os.time()
     for _, c in ipairs(listControllers()) do
@@ -5936,13 +5963,16 @@ PJ.giveBack = function(p, list)
     return got
 end
 -- host, once a second
+PJ.bodyAt = {}   -- when the host first saw each joiner body
 PJ.hostTick = function()
     if not dnCoop() then return end
     local now = os.clock()
+    local bodies = {}
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
         if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true)
            and dnValid(safe(function() return p.Controller end, nil)) then
             local a0 = p:GetAddress()
+            bodies[a0] = PJ.bodyAt[a0] or now
             if not PJ.base[a0] and select(2, PJ.itemCount(p)) >= 8 then PJ.base[a0] = PJ.contents(p) end
             local id, ver = PJ.idOf(p)
             if id then
@@ -5962,15 +5992,25 @@ PJ.hostTick = function()
                     -- a new body for this joiner: a reconnect gets its things back,
                     -- a respawn after death starts over
                     st.pawn, st.ready, st.lastSave = addr, false, now
+                    -- timers left from the old body would mark this one ready
+                    -- before its things are in
+                    st.loadAt, st.readyAt, st.kitAt = nil, nil, nil
+                    -- The game needs ~8 s to set a new body's inventory up. Count
+                    -- them from when the body appeared, not from when the joiner
+                    -- finished loading and told us its id: that left joiners
+                    -- standing there with nothing for 8 s longer than needed.
+                    local setUp = math.max(now + 1, bodies[a0] + 8)
+                    -- the id also means they can see the world now: dress everyone
+                    CS.due[#CS.due + 1] = os.time() + 1
                     if st.died and not PJ.testReconnect then
-                        st.died = false; st.ready = true; st.kitAt = now + 8
+                        st.died = false; st.ready = true; st.kitAt = setUp
                         log("PJ: " .. id .. " respawned after dying - starting fresh")
                     elseif PJ.hasSave(id) then
                         st.died = false
-                        st.loadAt = now + 8   -- let the game set the new body's inventory up first
+                        st.loadAt = setUp   -- let the game set the new body's inventory up first
                         st.tries = 0
                     else
-                        st.ready = true; st.kitAt = now + 8
+                        st.ready = true; st.kitAt = setUp
                         log("PJ: " .. id .. " has no save yet")
                     end
                 elseif st.loadAt and now >= st.loadAt then
@@ -5988,21 +6028,22 @@ PJ.hostTick = function()
                             log(("PJ: gave %s back %d thing(s) picked up before the load: %s"):format(id, PJ.giveBack(p, extra), table.concat(names, ", ")))
                         end)
                     end
-                    log(("PJ: loaded %s's save -> %s %s"):format(id, tostring(ok), tostring(why or "")))
+                    log(("PJ: loaded %s's save -> %s %s (body %.0fs old, saved health %s, health now %s)"):format(id, tostring(ok), tostring(why or ""),
+                        now - bodies[a0], tostring(m.MedicalComponent_Health), tostring(dnHealth(p))))
                     st.readyAt = now + 4
                     st.want = tonumber(m.items)
                 elseif st.readyAt and now >= st.readyAt then
                     -- (loading again on a shortfall made it worse: one load, then accept)
                     local have = PJ.itemCount(p)
                     st.readyAt, st.ready = nil, true
-                    log(("PJ: %s now has %d items (save had %s)"):format(id, have, tostring(st.want)))
+                    log(("PJ: %s now has %d items (save had %s), health %s"):format(id, have, tostring(st.want), tostring(dnHealth(p))))
                     if have > 1 then pcall(dnNotify, "Welcome back - your things were restored", p) end
                 elseif st.kitAt and now >= st.kitAt then
                     local _, nc = PJ.itemCount(p)
                     if nc < 8 and now < st.kitAt + 20 then goto continue end   -- inventory not built yet
                     st.kitAt = nil
                     local got = PJ.giveKit(p)
-                    log(("PJ: gave %s the starting clothes: %d of %d"):format(id, got, #PJ.KIT))
+                    log(("PJ: gave %s the starting clothes: %d of %d (body %.0fs old, health %s)"):format(id, got, #PJ.KIT, now - bodies[a0], tostring(dnHealth(p))))
                     -- the clothes are in their slots now but not on the body: a save
                     -- and load runs the game's own equip, which puts them on
                     if got > 0 then
@@ -6022,11 +6063,12 @@ PJ.hostTick = function()
         end
         ::continue::
     end
+    PJ.bodyAt = bodies
 end
 -- joiner: tell the host who we are (repeat until the name sticks)
 PJ.clientTick = function()
     PJ.t = PJ.t + 1
-    if PJ.t % 5 ~= 0 then return end
+    -- every second until the name sticks: the host can't load our things before it
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not dnValid(me) then return end
@@ -6838,6 +6880,66 @@ do
     end
     -- Quest test: a bounty (world quest) starts while the joiner is in. PASS =
     -- it lands in the co-op party (not the host's own list) and the joiner sees it.
+    -- apart test: the host goes 400 m away and comes back. The joiner must keep
+    -- the same host character the whole time, still dressed and geared.
+    A.apTick = function()
+        local z = A.ztest
+        z.t = z.t + 1
+        local cp, me = z.p, myPawn()
+        z.ph = z.ph or "wait"
+        if z.t == 2 then pcall(function() cp.bCanBeDamaged = false end) end
+        if z.ph == "wait" and z.t >= 12 and (A.settled(cp, PJ.idOf(cp)) or z.t >= 60) then
+            fwrite("sdmp_phase.txt", "apart:near"); z.ph, z.tp = "near", z.t
+        elseif z.ph == "near" and z.t == z.tp + 8 then
+            local l = me:K2_GetActorLocation()
+            z.home = { X = l.X, Y = l.Y, Z = l.Z + 20 }
+            me.CharacterMovement:SetMovementMode(5, 0)
+            local ok = me:K2_TeleportTo({ X = l.X + 40000, Y = l.Y, Z = l.Z + 3000 }, me:K2_GetActorRotation())
+            alog("AP: host went 400 m away -> " .. tostring(ok))
+            fwrite("sdmp_phase.txt", "apart:away"); z.ph, z.tp = "away", z.t
+        elseif z.ph == "away" and z.t == z.tp + 20 then
+            local ok = me:K2_TeleportTo(z.home, me:K2_GetActorRotation())
+            alog("AP: host came back -> " .. tostring(ok))
+            fwrite("sdmp_phase.txt", "apart:back"); z.ph, z.tp = "back", z.t
+        elseif z.ph == "back" and z.t == z.tp + 2 then
+            me.CharacterMovement:SetMovementMode(1, 0)
+        elseif z.ph == "back" and z.t == z.tp + 14 then
+            alog("AP done")
+            fwrite("sdmp_done.txt", "1"); z.ph = "end"
+        end
+    end
+    A.apSee = function()
+        for _, p in ipairs(FindAllOf("BP_PlayerCharacter_C") or {}) do
+            if dnValid(p) and p:IsLocallyControlled() == false and dnValid(safe(function() return p.PlayerState end, nil)) then
+                local function mesh(n)
+                    local c = safe(function() return p[n] end, nil)
+                    local m = dnValid(c) and safe(function() return c.SkeletalMesh end, nil) or nil
+                    return dnValid(m) and m:GetFName():ToString() or "none"
+                end
+                local gear = 0
+                pcall(function() p.Children:ForEach(function(_, e) if className(e:get()):find("Pickup") then gear = gear + 1 end end) end)
+                return { id = p:GetAddress(), look = ("%s/%s/%s"):format(mesh("Clothing_Torso"), mesh("Clothing_Legs"), mesh("Clothing_Feet")), gear = gear }
+            end
+        end
+        return { id = 0, look = "nobody", gear = 0 }
+    end
+    A.apClient = function()
+        local ph = (fread("sdmp_phase.txt") or ""):match("^apart:(%a+)")
+        if not ph or ph == A.apPh then return end
+        A.apPh = ph
+        gameDelay(ph == "near" and 3000 or (ph == "away" and 15000 or 8000), function()
+            local s = A.apSee()
+            if ph == "near" then
+                A.ap0 = s
+                alog(("AP: next to me the host wears %s, %d item(s) of gear"):format(s.look, s.gear))
+                return
+            end
+            local b = A.ap0 or { id = -1, look = "?", gear = -1 }
+            alog(("AP RESULT(client) host %s: same character=%s, wears %s (was %s), gear %d (was %d) -> %s"):format(
+                ph == "away" and "400 m away" or "back next to me", tostring(s.id == b.id), s.look, b.look, s.gear, b.gear,
+                (s.id == b.id and s.look == b.look and s.gear == b.gear and s.look ~= "none/none/none") and "PASS" or "FAIL"))
+        end)
+    end
     A.qTick = function()
         local z = A.ztest
         z.t = z.t + 1
@@ -9102,7 +9204,7 @@ do
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
-                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest") and not A.ztest then
+                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart") and not A.ztest then
                         A.ztest = { p = p, t = 0 }
                     elseif not A.play then
                         pcall(function() p.bCanBeDamaged = false end)
@@ -9186,7 +9288,7 @@ do
                 fwrite("sdmp_phase.txt", "ok:" .. r .. ":" .. t .. ":" .. ak .. ":" .. hn)
                 alog(("phase: replicate movement %s, server corrections %s"):format(r, t == "on" and "off" or "on"))
             end
-            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or A.zTick)() end
+            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or (A.test == "apart" and A.apTick) or A.zTick)() end
             A.serveT = (A.serveT or 0) + 1
             if A.test == "steam" then
                 if A.serveT == 5 then pcall(A.steamProbe3) end
@@ -9305,7 +9407,7 @@ do
                 A.step, A.t = "playing", 0
                 return
             end
-            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" then
+            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" then
                 -- no client-side god: we want the damage to land
                 alog("zombie test: standing still, host drives it")
                 A.step, A.t = "zwait", 0
@@ -9488,6 +9590,7 @@ do
             if A.test == "pick" then pcall(A.pkClient) end
             if A.test == "combat" then pcall(A.cbClient) end
             if A.test == "vehicle" then pcall(A.vhClient) end
+            if A.test == "apart" then pcall(A.apClient) end
             if (fread("sdmp_done.txt") or ""):find("1") or A.t > (A.test == "downed" and 260 or 120) then
                 if A.test == "downed" then DN.census("client final") end
                 A.step, A.t = "finished", 0

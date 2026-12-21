@@ -1221,3 +1221,29 @@ state (no shirt) it passes on both 0.1.9 and 0.1.10. Test-side, not fixed.
 Released 2026-12-21 on Nexus as the main-file update of 0.1.9 (0.1.9 archived,
 mod version 0.1.10-beta, changelog on the Logs tab). Built from this branch
 before PR 2 was merged.
+
+## Pop-in and empty inventory for joiners (0.1.11-beta, not released yet)
+
+From a player report (version unknown): characters and clothes pop in, the
+inventory starts empty.
+
+- **Partner deleted past 150 m.** Player characters used the default network
+  range. Out of range the partner's character was destroyed on the other
+  screen and re-created on return with no clothes at all, because clothes only
+  travel by multicast. `CS.keepRelevant` (host, every 1 s) now sets
+  `bAlwaysRelevant` on player characters, their attached `*Pickup` gear and
+  the car they sit in. Test: `apart` (host goes 400 m away and back; the
+  joiner must keep the same character, clothes and gear). In the suite.
+- **Joiner's things came ~13 s after they had a body.** The host waited 8 s
+  from when the joiner's id arrived, and the joiner sent the id only every 5th
+  tick. Now the id goes every tick and the 8 s count from when the host first
+  saw the body (`PJ.bodyAt`): 3-5 s after the joiner has a pawn.
+- `PJ.hostTick` clears `loadAt/readyAt/kitAt` on a new body. A `readyAt` left
+  from the old body marked the new one ready with 1 item in it.
+- Suite 2026-12-21: 12/13. `cloth` failed the known way (test took the shirt
+  off first, jacket landed in slot 22). An earlier run failed `skills` with
+  the joiner at ~2.6 health; it passed on 3 later runs. Damage carried over in
+  the save from the test before is likely, not proven.
+- **Open: a load can end one item short** ("now has 28 items (save had 29)",
+  "2 (save had 3)"). In logs back to 2026-12-18, so not from this change.
+  Which item goes missing is not known yet.
