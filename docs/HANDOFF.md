@@ -1195,3 +1195,26 @@ pressAnyKeySweep runs every 250 ms, removes every PressAnyKey prompt and
 every MenuWidget_C in the viewport, and runs fixInput2 when it removed a
 menu; the join step removes every copy too. Check: file command
 `client:menukey` presses the key twice and logs `MENU RESULT ... PASS`.
+
+## Joiner driving: under the car, laggy (0.1.10-beta)
+
+Mason, playing 0.1.9: driving looks buggy, the character shows under the car
+and it lags. Measured: the host attached a driving joiner with
+`K2_AttachToActor(car, snap)`, so the character's middle sat exactly on the
+car's origin (floor level, dz=0) on both screens, legs under the car. The game
+seats a driver on the vehicle's `PlayerLocation` scene component (on
+VehicleMesh, rel 30,-44,172 on the pickup). The host now attaches joiners to
+that component (fallback: the old snap). A host driving is seen in its seat by
+the joiner already. vehicle test has a new `VT RESULT joiner sits in the
+driver seat` line (0 from the seat).
+Lag: the joiner's steering goes to the host and the car comes back, so every
+input costs a full round trip; nothing on one PC can show that. What we cut:
+a released key used to keep counting as held for 0.15 s plus a 50 ms poll
+(~0.2 s of extra throttle/steering); now 0.1 s and a 20 ms poll. The car
+replicates at NetUpdateFrequency 100 with Chaos physics replication; on one
+PC the joiner sees it move every frame. Still open: client-side prediction
+for the joiner's car, if real two-PC play still feels late.
+cloth test is state-dependent: when the test joiner's save starts out wearing
+a shirt (the starting clothes), the test takes it off and the picked-up jacket
+lands in the bag (slot 22) instead of the torso slot -> FAIL. From the other
+state (no shirt) it passes on both 0.1.9 and 0.1.10. Test-side, not fixed.

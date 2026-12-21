@@ -4787,8 +4787,18 @@ BD.vehRx = function(who, u)
         BD.vh.seat[key] = { v = v, who = who }
         pcall(function() who.CharacterMovement:DisableMovement() end)
         pcall(function() who:SetActorEnableCollision(false) end)
-        pcall(function() who:K2_AttachToActor(v, FName("None"), 2, 2, 1, false) end)
-        log("VH: joiner is driving " .. className(v))
+        -- Seat them where the game seats a driver: its PlayerLocation scene
+        -- component on the vehicle mesh (~170 up on a pickup). Snapping to the
+        -- actor itself put the character's middle at the car's floor-level
+        -- origin, legs under the car, and that attachment replicates to
+        -- everyone, the joiner included.
+        local seatComp = safe(function() return v.PlayerLocation end, nil)
+        local how = "seat"
+        if not (dnValid(seatComp) and pcall(function() who:K2_AttachToComponent(seatComp, FName("None"), 2, 2, 1, false) end)) then
+            how = "car origin (no seat found)"
+            pcall(function() who:K2_AttachToActor(v, FName("None"), 2, 2, 1, false) end)
+        end
+        log("VH: joiner is driving " .. className(v) .. ", attached at the " .. how)
     elseif u.A == BD.VEH_INPUT and seat and dnValid(seat.v) then
         local mc = BD.vehMove(seat.v)
         if not dnValid(mc) then return end
@@ -5014,7 +5024,9 @@ end
 BD.vehKeys = function()
     if dnIsHost() or not BD.vh.mine then return end
     local now = os.clock()
-    local function held(n) return (now - (BD.vh.keys[n] or -10)) < 0.15 end
+    -- the key events fire every frame while held; 0.1 s covers 10+ fps and
+    -- lets go of the throttle or steering ~0.1 s sooner than the old 0.15 + 50 ms poll
+    local function held(n) return (now - (BD.vh.keys[n] or -10)) < 0.1 end
     local b = (held("MoveForward") and 1 or 0) + (held("MoveBackwards") and 2 or 0) + (held("Jump") and 4 or 0)
     local steer = (held("MoveRight") and 1000 or 0) - (held("MoveLeft") and 1000 or 0)
     local sig = b * 10000 + steer
@@ -5610,7 +5622,7 @@ BD.hook = function()
     if not BD.crHooked then pcall(BD.crHook) end
     if not BD.vh.loop then
         BD.vh.loop = true
-        gameLoop(50, function() pcall(BD.vehKeys) end)
+        gameLoop(20, function() pcall(BD.vehKeys) end)   -- 20 ms: a released key reaches the host sooner
         gameLoop(2000, function() pcall(BD.vehGhosts) end)
     end
     if not BD.pkHooked then
@@ -8284,6 +8296,14 @@ do
         elseif z.ph == "driving" then
             local seat = BD.vh.seat[cp:GetAddress()]
             if seat and not z.seated then z.seated, z.ls = true, z.v:K2_GetActorLocation() end
+            if seat and z.seated and not z.seatD and z.t >= z.tp + 8 then
+                local s = safe(function() return z.v.PlayerLocation:K2_GetComponentLocation() end, nil)
+                local pl = cp:K2_GetActorLocation()
+                z.seatD = s and math.sqrt((pl.X - s.X)^2 + (pl.Y - s.Y)^2 + (pl.Z - s.Z)^2) or -1
+                local vl = z.v:K2_GetActorLocation()
+                alog(("VT RESULT joiner sits in the driver seat: %.0f from the seat, %.0f above the car's origin -> %s"):format(z.seatD,
+                    pl.Z - vl.Z, (z.seatD >= 0 and z.seatD < 50) and "PASS" or "FAIL"))
+            end
             if seat == nil and z.seated and not z.out then z.out = true end
             if (z.t - z.tp) % 4 == 0 then
                 local l = z.v:K2_GetActorLocation()
