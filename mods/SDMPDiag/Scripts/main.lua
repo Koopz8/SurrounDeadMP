@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.9-beta"
+local SDMP_VERSION = "0.1.10-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -3793,13 +3793,20 @@ end)
 
 -- The main menu's "PRESS ANY KEY" prompt survives into the game after a
 -- listen travel / join. Once we have a player character, take it down.
-local PAK = { t = 0, n = 0 }
+-- Joiners also load the MainMenu level script (MainMenu_C), and it stays live
+-- all game: a key pressed on its prompt (while the joiner waits for the host
+-- to hand over a body, 8 s or more) runs its CreateMenu, which puts the main
+-- menu (Continue, Load...) back up with the mouse cursor on. Every press adds
+-- another copy. Nexus bug on 0.1.9: joiner stuck behind that menu, can't
+-- move. On a joiner, take every copy down and give input back to the game.
+local PAK = { t = 0, n = 0, m = 0 }
 local function pressAnyKeySweep()
     PAK.t = PAK.t + 1
-    if PAK.t % 8 ~= 0 then return end   -- every 2s
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    local joiner = not dnIsHost() and (ROLE[safe(function() return me.Role end, -1)] or "") == "AutonomousProxy"
+    if not joiner and PAK.t % 8 ~= 0 then return end   -- host: every 2s; joiner: every tick
     for _, w in ipairs(safe(function() return FindAllOf("PressAnyKeyWidget_C") end, nil) or {}) do
         if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
             local ok = pcall(function() w:RemoveFromParent() end)
@@ -3807,7 +3814,20 @@ local function pressAnyKeySweep()
             if PAK.n <= 3 then log("UI: removed leftover PRESS ANY KEY prompt -> " .. tostring(ok)) end
         end
     end
+    if not joiner then return end
+    local gone = 0
+    for _, w in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
+            if pcall(function() w:RemoveFromParent() end) then gone = gone + 1 end
+        end
+    end
+    if gone > 0 then
+        PAK.m = PAK.m + gone
+        if PAK.m <= 10 then log("UI: joiner had the main menu up again (" .. gone .. ") - removed it, input back to the game") end
+        pcall(fixInput2)
+    end
 end
+CS.PAK = PAK
 
 -- Joiner side: gear worn by OTHER players arrives as fresh copies of pickup
 -- actors, which start out like a dropped item (physics/collision on). That
@@ -7422,7 +7442,7 @@ do
         if role ~= me then return end
         fwrite("sdmp_cmd.txt", "")
         alog("cmd: " .. cmd)
-        local fn = ({ inv = A.cmdInv, buildreal = A.cmdBuildReal, give = A.cmdGive, jig = A.cmdJig, uid = A.cmdUid, movereal = A.cmdMoveReal, builds = A.cmdBuilds, lootprobe = A.cmdLootProbe, lua = A.cmdLua, equipprobe = A.cmdEquipProbe, equipmelee = A.cmdEquipMelee, aimoff = function() A.aimAt = nil end, combattrace = function() A.cbHooks(dnIsHost() and "host" or "client") end })[cmd]
+        local fn = ({ inv = A.cmdInv, buildreal = A.cmdBuildReal, give = A.cmdGive, jig = A.cmdJig, uid = A.cmdUid, movereal = A.cmdMoveReal, builds = A.cmdBuilds, lootprobe = A.cmdLootProbe, lua = A.cmdLua, menukey = A.cmdMenuKey, equipprobe = A.cmdEquipProbe, equipmelee = A.cmdEquipMelee, aimoff = function() A.aimAt = nil end, combattrace = function() A.cbHooks(dnIsHost() and "host" or "client") end })[cmd]
         if not fn then alog("cmd: unknown"); return end
         local ok, err = pcall(fn)
         if not ok then alog("cmd error: " .. tostring(err):sub(1, 300)) end
@@ -7961,6 +7981,29 @@ do
     -- sdmp_lua.txt next to the mod, so probes don't need a game restart.
     -- The chunk gets A, CS, BD, PR, PJ, alog, safe, dnValid, className,
     -- myPawn, gameDelay, bdGuid, bdPath through its environment.
+    -- dev (file command "client:menukey"): press a key on the joiner's leftover
+    -- MainMenu level script twice, the way a player hammering keys while loading
+    -- does, and check the sweep took the menus down and gave input back.
+    A.cmdMenuKey = function()
+        local lvl
+        for _, l in ipairs(FindAllOf("MainMenu_C") or {}) do if dnValid(l) then lvl = l end end
+        if not lvl then alog("MENU RESULT: INFO no MainMenu_C level script here"); return end
+        for _ = 1, 2 do pcall(function() lvl:Event_KeyDown() end) end
+        local function up()
+            local n = 0
+            for _, w in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+                if dnValid(w) and safe(function() return w:IsInViewport() end, false) then n = n + 1 end
+            end
+            return n
+        end
+        local n0 = up()
+        gameDelay(2000, function()
+            local pc = dnLocalPC()
+            local n1, cur = up(), safe(function() return pc.bShowMouseCursor end, "?")
+            alog(("MENU RESULT: menus after 2 key presses %d -> %d after 2s, mouse cursor %s -> %s"):format(n0, n1,
+                tostring(cur), (n0 > 0 and n1 == 0 and cur == false) and "PASS" or "FAIL"))
+        end)
+    end
     A.cmdLua = function()
         if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end
         local src = fread("sdmp_lua.txt")
@@ -9226,9 +9269,11 @@ do
             -- the client's main menu never closes on its own; take it down
             -- rather than clicking Continue, which runs the client's own
             -- save-load flow
-            local m = menu()
-            if m then
-                alog("removing main menu -> " .. tostring(pcall(function() m:RemoveFromParent() end)))
+            -- every copy: each key pressed while loading adds one
+            for _, m in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+                if m:IsValid() and safe(function() return m:IsInViewport() end, false) then
+                    alog("removing main menu -> " .. tostring(pcall(function() m:RemoveFromParent() end)))
+                end
             end
             fixInput2()
             buildUI()

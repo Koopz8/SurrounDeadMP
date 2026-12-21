@@ -1178,3 +1178,20 @@ same setup: players who added -nosteam for 0.1.8 should both keep it or both
 remove it.
 With Steam on the game uses a different save folder (Load list empty for
 saves made without Steam) - the game's behaviour, not ours.
+
+## Joiner stuck behind the main menu (0.1.10-beta)
+
+Nexus bug on 0.1.9 (two PCs, no log): the joiner loads in, both players see
+each other, but the main menu (Continue...) stays on the joiner's screen and
+they can't move. Cause, reproduced on one PC: a joiner also loads the
+MainMenu level script (`MainMenu_C` in /Game/Levels/MainMenu), and it stays
+live all game with input enabled. Its "PRESS ANY KEY" prompt comes up while
+the joiner waits for the host to hand over a body (8 s or more); a key
+pressed there runs `Event_KeyDown` -> `CreateMenu`, which puts `MenuWidget_C`
+up with the mouse cursor on, one more copy per press. The join step only
+removed one menu (and the automated client never presses keys, so tests
+never saw it). Fix: on a joiner (AutonomousProxy pawn, not host),
+pressAnyKeySweep runs every 250 ms, removes every PressAnyKey prompt and
+every MenuWidget_C in the viewport, and runs fixInput2 when it removed a
+menu; the join step removes every copy too. Check: file command
+`client:menukey` presses the key twice and logs `MENU RESULT ... PASS`.
