@@ -1218,3 +1218,6 @@ cloth test is state-dependent: when the test joiner's save starts out wearing
 a shirt (the starting clothes), the test takes it off and the picked-up jacket
 lands in the bag (slot 22) instead of the torso slot -> FAIL. From the other
 state (no shirt) it passes on both 0.1.9 and 0.1.10. Test-side, not fixed.
+Released 2026-12-21 on Nexus as the main-file update of 0.1.9 (0.1.9 archived,
+mod version 0.1.10-beta, changelog on the Logs tab). Built from this branch
+before PR 2 was merged.
