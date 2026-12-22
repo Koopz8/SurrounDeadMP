@@ -1222,7 +1222,7 @@ Released 2026-12-21 on Nexus as the main-file update of 0.1.9 (0.1.9 archived,
 mod version 0.1.10-beta, changelog on the Logs tab). Built from this branch
 before PR 2 was merged.
 
-## Pop-in and empty inventory for joiners (0.1.11-beta, not released yet)
+## Pop-in and empty inventory for joiners (0.1.11-beta)
 
 From a player report (version unknown): characters and clothes pop in, the
 inventory starts empty.
@@ -1247,3 +1247,5 @@ inventory starts empty.
 - **Open: a load can end one item short** ("now has 28 items (save had 29)",
   "2 (save had 3)"). In logs back to 2026-12-18, so not from this change.
   Which item goes missing is not known yet.
+
+Released 2026-12-22 on Nexus as the main-file update of 0.1.10 (0.1.10 archived).
