@@ -1178,3 +1178,74 @@ same setup: players who added -nosteam for 0.1.8 should both keep it or both
 remove it.
 With Steam on the game uses a different save folder (Load list empty for
 saves made without Steam) - the game's behaviour, not ours.
+
+## Joiner stuck behind the main menu (0.1.10-beta)
+
+Nexus bug on 0.1.9 (two PCs, no log): the joiner loads in, both players see
+each other, but the main menu (Continue...) stays on the joiner's screen and
+they can't move. Cause, reproduced on one PC: a joiner also loads the
+MainMenu level script (`MainMenu_C` in /Game/Levels/MainMenu), and it stays
+live all game with input enabled. Its "PRESS ANY KEY" prompt comes up while
+the joiner waits for the host to hand over a body (8 s or more); a key
+pressed there runs `Event_KeyDown` -> `CreateMenu`, which puts `MenuWidget_C`
+up with the mouse cursor on, one more copy per press. The join step only
+removed one menu (and the automated client never presses keys, so tests
+never saw it). Fix: on a joiner (AutonomousProxy pawn, not host),
+pressAnyKeySweep runs every 250 ms, removes every PressAnyKey prompt and
+every MenuWidget_C in the viewport, and runs fixInput2 when it removed a
+menu; the join step removes every copy too. Check: file command
+`client:menukey` presses the key twice and logs `MENU RESULT ... PASS`.
+
+## Joiner driving: under the car, laggy (0.1.10-beta)
+
+Mason, playing 0.1.9: driving looks buggy, the character shows under the car
+and it lags. Measured: the host attached a driving joiner with
+`K2_AttachToActor(car, snap)`, so the character's middle sat exactly on the
+car's origin (floor level, dz=0) on both screens, legs under the car. The game
+seats a driver on the vehicle's `PlayerLocation` scene component (on
+VehicleMesh, rel 30,-44,172 on the pickup). The host now attaches joiners to
+that component (fallback: the old snap). A host driving is seen in its seat by
+the joiner already. vehicle test has a new `VT RESULT joiner sits in the
+driver seat` line (0 from the seat).
+Lag: the joiner's steering goes to the host and the car comes back, so every
+input costs a full round trip; nothing on one PC can show that. What we cut:
+a released key used to keep counting as held for 0.15 s plus a 50 ms poll
+(~0.2 s of extra throttle/steering); now 0.1 s and a 20 ms poll. The car
+replicates at NetUpdateFrequency 100 with Chaos physics replication; on one
+PC the joiner sees it move every frame. Still open: client-side prediction
+for the joiner's car, if real two-PC play still feels late.
+cloth test is state-dependent: when the test joiner's save starts out wearing
+a shirt (the starting clothes), the test takes it off and the picked-up jacket
+lands in the bag (slot 22) instead of the torso slot -> FAIL. From the other
+state (no shirt) it passes on both 0.1.9 and 0.1.10. Test-side, not fixed.
+Released 2026-12-21 on Nexus as the main-file update of 0.1.9 (0.1.9 archived,
+mod version 0.1.10-beta, changelog on the Logs tab). Built from this branch
+before PR 2 was merged.
+
+## Pop-in and empty inventory for joiners (0.1.11-beta)
+
+From a player report (version unknown): characters and clothes pop in, the
+inventory starts empty.
+
+- **Partner deleted past 150 m.** Player characters used the default network
+  range. Out of range the partner's character was destroyed on the other
+  screen and re-created on return with no clothes at all, because clothes only
+  travel by multicast. `CS.keepRelevant` (host, every 1 s) now sets
+  `bAlwaysRelevant` on player characters, their attached `*Pickup` gear and
+  the car they sit in. Test: `apart` (host goes 400 m away and back; the
+  joiner must keep the same character, clothes and gear). In the suite.
+- **Joiner's things came ~13 s after they had a body.** The host waited 8 s
+  from when the joiner's id arrived, and the joiner sent the id only every 5th
+  tick. Now the id goes every tick and the 8 s count from when the host first
+  saw the body (`PJ.bodyAt`): 3-5 s after the joiner has a pawn.
+- `PJ.hostTick` clears `loadAt/readyAt/kitAt` on a new body. A `readyAt` left
+  from the old body marked the new one ready with 1 item in it.
+- Suite 2026-12-21: 12/13. `cloth` failed the known way (test took the shirt
+  off first, jacket landed in slot 22). An earlier run failed `skills` with
+  the joiner at ~2.6 health; it passed on 3 later runs. Damage carried over in
+  the save from the test before is likely, not proven.
+- **Open: a load can end one item short** ("now has 28 items (save had 29)",
+  "2 (save had 3)"). In logs back to 2026-12-18, so not from this change.
+  Which item goes missing is not known yet.
+
+Released 2026-12-22 on Nexus as the main-file update of 0.1.10 (0.1.10 archived).

@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.9-beta"
+local SDMP_VERSION = "0.1.11-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -3148,6 +3148,32 @@ end
 -- co-op is running the host turns replication on for anything attached to a
 -- player; Unreal then sends the actor along with its attachment.
 CS.gearDone = CS.gearDone or {}
+-- Players must never drop out of each other's network range (150 m by
+-- default). When they did, the partner's character was deleted on the other
+-- screen and made again on the way back - and since clothes only travel by
+-- multicast, it came back undressed for good. Keep player characters, what
+-- they wear and the car they sit in relevant at any distance.
+CS.keepRelevant = function()
+    local function keep(a)
+        if dnValid(a) and safe(function() return a.bAlwaysRelevant end, true) == false then
+            pcall(function() a.bAlwaysRelevant = true end)
+            CS.kept = (CS.kept or 0) + 1
+            if CS.kept <= 12 then log("NET: " .. className(a) .. " now stays visible at any distance") end
+        end
+    end
+    for _, p in ipairs(livePlayers(10)) do
+        if dnValid(p) then
+            keep(p)
+            local list = {}
+            pcall(function() p.Children:ForEach(function(_, e) list[#list + 1] = e:get() end) end)
+            for _, a in ipairs(list) do
+                if dnValid(a) and className(a):find("Pickup") and dnValid(safe(function() return a:GetAttachParentActor() end, nil)) then keep(a) end
+            end
+            local car = safe(function() return p:GetAttachParentActor() end, nil)
+            if dnValid(car) then keep(car) end
+        end
+    end
+end
 local function gearReplicate()
     local n = 0
     for _, p in ipairs(livePlayers(10)) do
@@ -3230,6 +3256,7 @@ local function clothingSync()
     clothingDrain()
     CS.gt = (CS.gt or 0) + 1
     if CS.gt % 8 == 0 and dnCoop() then pcall(gearReplicate) end   -- every 2s
+    if CS.gt % 4 == 2 and dnCoop() then pcall(CS.keepRelevant) end -- every 1s
     if CS.gt % 8 == 4 and dnCoop() then pcall(groundReplicate) end -- every 2s, offset
     local now = os.time()
     for _, c in ipairs(listControllers()) do
@@ -3793,13 +3820,20 @@ end)
 
 -- The main menu's "PRESS ANY KEY" prompt survives into the game after a
 -- listen travel / join. Once we have a player character, take it down.
-local PAK = { t = 0, n = 0 }
+-- Joiners also load the MainMenu level script (MainMenu_C), and it stays live
+-- all game: a key pressed on its prompt (while the joiner waits for the host
+-- to hand over a body, 8 s or more) runs its CreateMenu, which puts the main
+-- menu (Continue, Load...) back up with the mouse cursor on. Every press adds
+-- another copy. Nexus bug on 0.1.9: joiner stuck behind that menu, can't
+-- move. On a joiner, take every copy down and give input back to the game.
+local PAK = { t = 0, n = 0, m = 0 }
 local function pressAnyKeySweep()
     PAK.t = PAK.t + 1
-    if PAK.t % 8 ~= 0 then return end   -- every 2s
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    local joiner = not dnIsHost() and (ROLE[safe(function() return me.Role end, -1)] or "") == "AutonomousProxy"
+    if not joiner and PAK.t % 8 ~= 0 then return end   -- host: every 2s; joiner: every tick
     for _, w in ipairs(safe(function() return FindAllOf("PressAnyKeyWidget_C") end, nil) or {}) do
         if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
             local ok = pcall(function() w:RemoveFromParent() end)
@@ -3807,7 +3841,20 @@ local function pressAnyKeySweep()
             if PAK.n <= 3 then log("UI: removed leftover PRESS ANY KEY prompt -> " .. tostring(ok)) end
         end
     end
+    if not joiner then return end
+    local gone = 0
+    for _, w in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
+            if pcall(function() w:RemoveFromParent() end) then gone = gone + 1 end
+        end
+    end
+    if gone > 0 then
+        PAK.m = PAK.m + gone
+        if PAK.m <= 10 then log("UI: joiner had the main menu up again (" .. gone .. ") - removed it, input back to the game") end
+        pcall(fixInput2)
+    end
 end
+CS.PAK = PAK
 
 -- Joiner side: gear worn by OTHER players arrives as fresh copies of pickup
 -- actors, which start out like a dropped item (physics/collision on). That
@@ -4767,8 +4814,18 @@ BD.vehRx = function(who, u)
         BD.vh.seat[key] = { v = v, who = who }
         pcall(function() who.CharacterMovement:DisableMovement() end)
         pcall(function() who:SetActorEnableCollision(false) end)
-        pcall(function() who:K2_AttachToActor(v, FName("None"), 2, 2, 1, false) end)
-        log("VH: joiner is driving " .. className(v))
+        -- Seat them where the game seats a driver: its PlayerLocation scene
+        -- component on the vehicle mesh (~170 up on a pickup). Snapping to the
+        -- actor itself put the character's middle at the car's floor-level
+        -- origin, legs under the car, and that attachment replicates to
+        -- everyone, the joiner included.
+        local seatComp = safe(function() return v.PlayerLocation end, nil)
+        local how = "seat"
+        if not (dnValid(seatComp) and pcall(function() who:K2_AttachToComponent(seatComp, FName("None"), 2, 2, 1, false) end)) then
+            how = "car origin (no seat found)"
+            pcall(function() who:K2_AttachToActor(v, FName("None"), 2, 2, 1, false) end)
+        end
+        log("VH: joiner is driving " .. className(v) .. ", attached at the " .. how)
     elseif u.A == BD.VEH_INPUT and seat and dnValid(seat.v) then
         local mc = BD.vehMove(seat.v)
         if not dnValid(mc) then return end
@@ -4994,7 +5051,9 @@ end
 BD.vehKeys = function()
     if dnIsHost() or not BD.vh.mine then return end
     local now = os.clock()
-    local function held(n) return (now - (BD.vh.keys[n] or -10)) < 0.15 end
+    -- the key events fire every frame while held; 0.1 s covers 10+ fps and
+    -- lets go of the throttle or steering ~0.1 s sooner than the old 0.15 + 50 ms poll
+    local function held(n) return (now - (BD.vh.keys[n] or -10)) < 0.1 end
     local b = (held("MoveForward") and 1 or 0) + (held("MoveBackwards") and 2 or 0) + (held("Jump") and 4 or 0)
     local steer = (held("MoveRight") and 1000 or 0) - (held("MoveLeft") and 1000 or 0)
     local sig = b * 10000 + steer
@@ -5590,7 +5649,7 @@ BD.hook = function()
     if not BD.crHooked then pcall(BD.crHook) end
     if not BD.vh.loop then
         BD.vh.loop = true
-        gameLoop(50, function() pcall(BD.vehKeys) end)
+        gameLoop(20, function() pcall(BD.vehKeys) end)   -- 20 ms: a released key reaches the host sooner
         gameLoop(2000, function() pcall(BD.vehGhosts) end)
     end
     if not BD.pkHooked then
@@ -5904,13 +5963,16 @@ PJ.giveBack = function(p, list)
     return got
 end
 -- host, once a second
+PJ.bodyAt = {}   -- when the host first saw each joiner body
 PJ.hostTick = function()
     if not dnCoop() then return end
     local now = os.clock()
+    local bodies = {}
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
         if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true)
            and dnValid(safe(function() return p.Controller end, nil)) then
             local a0 = p:GetAddress()
+            bodies[a0] = PJ.bodyAt[a0] or now
             if not PJ.base[a0] and select(2, PJ.itemCount(p)) >= 8 then PJ.base[a0] = PJ.contents(p) end
             local id, ver = PJ.idOf(p)
             if id then
@@ -5930,15 +5992,25 @@ PJ.hostTick = function()
                     -- a new body for this joiner: a reconnect gets its things back,
                     -- a respawn after death starts over
                     st.pawn, st.ready, st.lastSave = addr, false, now
+                    -- timers left from the old body would mark this one ready
+                    -- before its things are in
+                    st.loadAt, st.readyAt, st.kitAt = nil, nil, nil
+                    -- The game needs ~8 s to set a new body's inventory up. Count
+                    -- them from when the body appeared, not from when the joiner
+                    -- finished loading and told us its id: that left joiners
+                    -- standing there with nothing for 8 s longer than needed.
+                    local setUp = math.max(now + 1, bodies[a0] + 8)
+                    -- the id also means they can see the world now: dress everyone
+                    CS.due[#CS.due + 1] = os.time() + 1
                     if st.died and not PJ.testReconnect then
-                        st.died = false; st.ready = true; st.kitAt = now + 8
+                        st.died = false; st.ready = true; st.kitAt = setUp
                         log("PJ: " .. id .. " respawned after dying - starting fresh")
                     elseif PJ.hasSave(id) then
                         st.died = false
-                        st.loadAt = now + 8   -- let the game set the new body's inventory up first
+                        st.loadAt = setUp   -- let the game set the new body's inventory up first
                         st.tries = 0
                     else
-                        st.ready = true; st.kitAt = now + 8
+                        st.ready = true; st.kitAt = setUp
                         log("PJ: " .. id .. " has no save yet")
                     end
                 elseif st.loadAt and now >= st.loadAt then
@@ -5956,21 +6028,22 @@ PJ.hostTick = function()
                             log(("PJ: gave %s back %d thing(s) picked up before the load: %s"):format(id, PJ.giveBack(p, extra), table.concat(names, ", ")))
                         end)
                     end
-                    log(("PJ: loaded %s's save -> %s %s"):format(id, tostring(ok), tostring(why or "")))
+                    log(("PJ: loaded %s's save -> %s %s (body %.0fs old, saved health %s, health now %s)"):format(id, tostring(ok), tostring(why or ""),
+                        now - bodies[a0], tostring(m.MedicalComponent_Health), tostring(dnHealth(p))))
                     st.readyAt = now + 4
                     st.want = tonumber(m.items)
                 elseif st.readyAt and now >= st.readyAt then
                     -- (loading again on a shortfall made it worse: one load, then accept)
                     local have = PJ.itemCount(p)
                     st.readyAt, st.ready = nil, true
-                    log(("PJ: %s now has %d items (save had %s)"):format(id, have, tostring(st.want)))
+                    log(("PJ: %s now has %d items (save had %s), health %s"):format(id, have, tostring(st.want), tostring(dnHealth(p))))
                     if have > 1 then pcall(dnNotify, "Welcome back - your things were restored", p) end
                 elseif st.kitAt and now >= st.kitAt then
                     local _, nc = PJ.itemCount(p)
                     if nc < 8 and now < st.kitAt + 20 then goto continue end   -- inventory not built yet
                     st.kitAt = nil
                     local got = PJ.giveKit(p)
-                    log(("PJ: gave %s the starting clothes: %d of %d"):format(id, got, #PJ.KIT))
+                    log(("PJ: gave %s the starting clothes: %d of %d (body %.0fs old, health %s)"):format(id, got, #PJ.KIT, now - bodies[a0], tostring(dnHealth(p))))
                     -- the clothes are in their slots now but not on the body: a save
                     -- and load runs the game's own equip, which puts them on
                     if got > 0 then
@@ -5990,11 +6063,12 @@ PJ.hostTick = function()
         end
         ::continue::
     end
+    PJ.bodyAt = bodies
 end
 -- joiner: tell the host who we are (repeat until the name sticks)
 PJ.clientTick = function()
     PJ.t = PJ.t + 1
-    if PJ.t % 5 ~= 0 then return end
+    -- every second until the name sticks: the host can't load our things before it
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not dnValid(me) then return end
@@ -6806,6 +6880,66 @@ do
     end
     -- Quest test: a bounty (world quest) starts while the joiner is in. PASS =
     -- it lands in the co-op party (not the host's own list) and the joiner sees it.
+    -- apart test: the host goes 400 m away and comes back. The joiner must keep
+    -- the same host character the whole time, still dressed and geared.
+    A.apTick = function()
+        local z = A.ztest
+        z.t = z.t + 1
+        local cp, me = z.p, myPawn()
+        z.ph = z.ph or "wait"
+        if z.t == 2 then pcall(function() cp.bCanBeDamaged = false end) end
+        if z.ph == "wait" and z.t >= 12 and (A.settled(cp, PJ.idOf(cp)) or z.t >= 60) then
+            fwrite("sdmp_phase.txt", "apart:near"); z.ph, z.tp = "near", z.t
+        elseif z.ph == "near" and z.t == z.tp + 8 then
+            local l = me:K2_GetActorLocation()
+            z.home = { X = l.X, Y = l.Y, Z = l.Z + 20 }
+            me.CharacterMovement:SetMovementMode(5, 0)
+            local ok = me:K2_TeleportTo({ X = l.X + 40000, Y = l.Y, Z = l.Z + 3000 }, me:K2_GetActorRotation())
+            alog("AP: host went 400 m away -> " .. tostring(ok))
+            fwrite("sdmp_phase.txt", "apart:away"); z.ph, z.tp = "away", z.t
+        elseif z.ph == "away" and z.t == z.tp + 20 then
+            local ok = me:K2_TeleportTo(z.home, me:K2_GetActorRotation())
+            alog("AP: host came back -> " .. tostring(ok))
+            fwrite("sdmp_phase.txt", "apart:back"); z.ph, z.tp = "back", z.t
+        elseif z.ph == "back" and z.t == z.tp + 2 then
+            me.CharacterMovement:SetMovementMode(1, 0)
+        elseif z.ph == "back" and z.t == z.tp + 14 then
+            alog("AP done")
+            fwrite("sdmp_done.txt", "1"); z.ph = "end"
+        end
+    end
+    A.apSee = function()
+        for _, p in ipairs(FindAllOf("BP_PlayerCharacter_C") or {}) do
+            if dnValid(p) and p:IsLocallyControlled() == false and dnValid(safe(function() return p.PlayerState end, nil)) then
+                local function mesh(n)
+                    local c = safe(function() return p[n] end, nil)
+                    local m = dnValid(c) and safe(function() return c.SkeletalMesh end, nil) or nil
+                    return dnValid(m) and m:GetFName():ToString() or "none"
+                end
+                local gear = 0
+                pcall(function() p.Children:ForEach(function(_, e) if className(e:get()):find("Pickup") then gear = gear + 1 end end) end)
+                return { id = p:GetAddress(), look = ("%s/%s/%s"):format(mesh("Clothing_Torso"), mesh("Clothing_Legs"), mesh("Clothing_Feet")), gear = gear }
+            end
+        end
+        return { id = 0, look = "nobody", gear = 0 }
+    end
+    A.apClient = function()
+        local ph = (fread("sdmp_phase.txt") or ""):match("^apart:(%a+)")
+        if not ph or ph == A.apPh then return end
+        A.apPh = ph
+        gameDelay(ph == "near" and 3000 or (ph == "away" and 15000 or 8000), function()
+            local s = A.apSee()
+            if ph == "near" then
+                A.ap0 = s
+                alog(("AP: next to me the host wears %s, %d item(s) of gear"):format(s.look, s.gear))
+                return
+            end
+            local b = A.ap0 or { id = -1, look = "?", gear = -1 }
+            alog(("AP RESULT(client) host %s: same character=%s, wears %s (was %s), gear %d (was %d) -> %s"):format(
+                ph == "away" and "400 m away" or "back next to me", tostring(s.id == b.id), s.look, b.look, s.gear, b.gear,
+                (s.id == b.id and s.look == b.look and s.gear == b.gear and s.look ~= "none/none/none") and "PASS" or "FAIL"))
+        end)
+    end
     A.qTick = function()
         local z = A.ztest
         z.t = z.t + 1
@@ -7422,7 +7556,7 @@ do
         if role ~= me then return end
         fwrite("sdmp_cmd.txt", "")
         alog("cmd: " .. cmd)
-        local fn = ({ inv = A.cmdInv, buildreal = A.cmdBuildReal, give = A.cmdGive, jig = A.cmdJig, uid = A.cmdUid, movereal = A.cmdMoveReal, builds = A.cmdBuilds, lootprobe = A.cmdLootProbe, lua = A.cmdLua, equipprobe = A.cmdEquipProbe, equipmelee = A.cmdEquipMelee, aimoff = function() A.aimAt = nil end, combattrace = function() A.cbHooks(dnIsHost() and "host" or "client") end })[cmd]
+        local fn = ({ inv = A.cmdInv, buildreal = A.cmdBuildReal, give = A.cmdGive, jig = A.cmdJig, uid = A.cmdUid, movereal = A.cmdMoveReal, builds = A.cmdBuilds, lootprobe = A.cmdLootProbe, lua = A.cmdLua, menukey = A.cmdMenuKey, equipprobe = A.cmdEquipProbe, equipmelee = A.cmdEquipMelee, aimoff = function() A.aimAt = nil end, combattrace = function() A.cbHooks(dnIsHost() and "host" or "client") end })[cmd]
         if not fn then alog("cmd: unknown"); return end
         local ok, err = pcall(fn)
         if not ok then alog("cmd error: " .. tostring(err):sub(1, 300)) end
@@ -7961,6 +8095,29 @@ do
     -- sdmp_lua.txt next to the mod, so probes don't need a game restart.
     -- The chunk gets A, CS, BD, PR, PJ, alog, safe, dnValid, className,
     -- myPawn, gameDelay, bdGuid, bdPath through its environment.
+    -- dev (file command "client:menukey"): press a key on the joiner's leftover
+    -- MainMenu level script twice, the way a player hammering keys while loading
+    -- does, and check the sweep took the menus down and gave input back.
+    A.cmdMenuKey = function()
+        local lvl
+        for _, l in ipairs(FindAllOf("MainMenu_C") or {}) do if dnValid(l) then lvl = l end end
+        if not lvl then alog("MENU RESULT: INFO no MainMenu_C level script here"); return end
+        for _ = 1, 2 do pcall(function() lvl:Event_KeyDown() end) end
+        local function up()
+            local n = 0
+            for _, w in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+                if dnValid(w) and safe(function() return w:IsInViewport() end, false) then n = n + 1 end
+            end
+            return n
+        end
+        local n0 = up()
+        gameDelay(2000, function()
+            local pc = dnLocalPC()
+            local n1, cur = up(), safe(function() return pc.bShowMouseCursor end, "?")
+            alog(("MENU RESULT: menus after 2 key presses %d -> %d after 2s, mouse cursor %s -> %s"):format(n0, n1,
+                tostring(cur), (n0 > 0 and n1 == 0 and cur == false) and "PASS" or "FAIL"))
+        end)
+    end
     A.cmdLua = function()
         if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end
         local src = fread("sdmp_lua.txt")
@@ -8241,6 +8398,14 @@ do
         elseif z.ph == "driving" then
             local seat = BD.vh.seat[cp:GetAddress()]
             if seat and not z.seated then z.seated, z.ls = true, z.v:K2_GetActorLocation() end
+            if seat and z.seated and not z.seatD and z.t >= z.tp + 8 then
+                local s = safe(function() return z.v.PlayerLocation:K2_GetComponentLocation() end, nil)
+                local pl = cp:K2_GetActorLocation()
+                z.seatD = s and math.sqrt((pl.X - s.X)^2 + (pl.Y - s.Y)^2 + (pl.Z - s.Z)^2) or -1
+                local vl = z.v:K2_GetActorLocation()
+                alog(("VT RESULT joiner sits in the driver seat: %.0f from the seat, %.0f above the car's origin -> %s"):format(z.seatD,
+                    pl.Z - vl.Z, (z.seatD >= 0 and z.seatD < 50) and "PASS" or "FAIL"))
+            end
             if seat == nil and z.seated and not z.out then z.out = true end
             if (z.t - z.tp) % 4 == 0 then
                 local l = z.v:K2_GetActorLocation()
@@ -9039,7 +9204,7 @@ do
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
-                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest") and not A.ztest then
+                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart") and not A.ztest then
                         A.ztest = { p = p, t = 0 }
                     elseif not A.play then
                         pcall(function() p.bCanBeDamaged = false end)
@@ -9123,7 +9288,7 @@ do
                 fwrite("sdmp_phase.txt", "ok:" .. r .. ":" .. t .. ":" .. ak .. ":" .. hn)
                 alog(("phase: replicate movement %s, server corrections %s"):format(r, t == "on" and "off" or "on"))
             end
-            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or A.zTick)() end
+            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or (A.test == "apart" and A.apTick) or A.zTick)() end
             A.serveT = (A.serveT or 0) + 1
             if A.test == "steam" then
                 if A.serveT == 5 then pcall(A.steamProbe3) end
@@ -9226,9 +9391,11 @@ do
             -- the client's main menu never closes on its own; take it down
             -- rather than clicking Continue, which runs the client's own
             -- save-load flow
-            local m = menu()
-            if m then
-                alog("removing main menu -> " .. tostring(pcall(function() m:RemoveFromParent() end)))
+            -- every copy: each key pressed while loading adds one
+            for _, m in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+                if m:IsValid() and safe(function() return m:IsInViewport() end, false) then
+                    alog("removing main menu -> " .. tostring(pcall(function() m:RemoveFromParent() end)))
+                end
             end
             fixInput2()
             buildUI()
@@ -9240,7 +9407,7 @@ do
                 A.step, A.t = "playing", 0
                 return
             end
-            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" then
+            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" then
                 -- no client-side god: we want the damage to land
                 alog("zombie test: standing still, host drives it")
                 A.step, A.t = "zwait", 0
@@ -9423,6 +9590,7 @@ do
             if A.test == "pick" then pcall(A.pkClient) end
             if A.test == "combat" then pcall(A.cbClient) end
             if A.test == "vehicle" then pcall(A.vhClient) end
+            if A.test == "apart" then pcall(A.apClient) end
             if (fread("sdmp_done.txt") or ""):find("1") or A.t > (A.test == "downed" and 260 or 120) then
                 if A.test == "downed" then DN.census("client final") end
                 A.step, A.t = "finished", 0
