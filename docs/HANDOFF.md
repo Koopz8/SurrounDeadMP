@@ -1254,7 +1254,7 @@ inventory starts empty.
 
 Released 2026-12-22 on Nexus as the main-file update of 0.1.10 (0.1.10 archived).
 
-## Joiner's walking stutter (2026-12-23, 9900K, not released yet)
+## Joiner's walking stutter (0.1.12-beta)
 
 **Cause.** `BP_PlayerCharacter`'s `CapsuleComponent` has component replication
 on. The capsule is the root, so its `RelativeLocation` is the character's
@@ -1280,7 +1280,10 @@ needs it. `ReplicatedMovement` still carries positions to everyone else.
 | Fixed build, lag relay | 20 / 2 / 1 / 0 / 0 / 0 | 88 / 98 / 99 / 100 / 100 / 100% |
 
 The relay was 40-60 ms each way with 1% loss. The 20 was nearly all one freeze
-of about 0.3 s. It didn't come back in the next five walks; cause not known.
+of about 0.3 s. It didn't come back in the next five walks. Probably the
+joiner bumping into a wall: those walks were in a small room, and walking into
+a wall reads the same way. Three outdoor walks over the relay: 62 / 57 / 61
+put back on the old build, 0 / 0 / 0 on the fixed one.
 At 30 fps the old behaviour was much weaker (5 steps), which fits the old notes.
 
 - Test: `walk`, first in the suite. The joiner walks and counts short steps at
@@ -1294,3 +1297,6 @@ At 30 fps the old behaviour was much weaker (5 steps), which fits the old notes.
 - A host started with `-nullrhi` never gets past the main menu step, so it's no
   use for tests.
 - Suite 2026-12-23: 14/14, `cloth` included.
+
+Released 2026-12-23 on Nexus as the main-file update of 0.1.11 (0.1.11 archived,
+stutter line taken out of the known issues). Built from claude/walking-stutter.
