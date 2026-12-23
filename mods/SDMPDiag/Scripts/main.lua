@@ -4124,6 +4124,36 @@ RegisterConsoleCommandHandler("sdmp_friendlyfire", function()
     return true
 end)
 
+-- The joiner's walking stutter. BP_PlayerCharacter's capsule (its root, so the
+-- character's actual position) has component replication on, so the host sends
+-- its RelativeLocation as a plain property as well as through the character
+-- movement system. The movement system knows to leave the owning player's own
+-- position alone; the plain property doesn't, so every update put the joiner
+-- back to where the host last had them (about a third of all steps lost at
+-- 60 fps). ReplicatedMovement still carries everyone else's position.
+-- The class default covers characters spawned from now on; the sweep covers
+-- ones that already exist.
+CS.capsuleFix = function()
+    if not dnIsHost() then return end
+    local cdo = safe(function() return StaticFindObject("/Game/Blueprints/BP_PlayerCharacter.Default__BP_PlayerCharacter_C") end, nil)
+    local dc = dnValid(cdo) and safe(function() return cdo.CapsuleComponent end, nil)
+    if dnValid(dc) and safe(function() return dc.bReplicates end, false) == true then
+        pcall(function() dc.bReplicates = false end)
+        log("MOVE: player capsule default replicates -> " .. tostring(safe(function() return dc.bReplicates end, "?")))
+    end
+    for _, p in ipairs(livePlayers(5)) do
+        local c = safe(function() return p.CapsuleComponent end, nil)
+        if dnValid(c) and safe(function() return c.bReplicates end, false) == true then
+            pcall(function() c:SetIsReplicated(false) end)
+            log("MOVE: stopped a player's capsule replicating on its own -> " .. tostring(safe(function() return c.bReplicates end, "?")))
+        end
+    end
+end
+gameLoop(1000, function()
+    local ok, err = pcall(CS.capsuleFix)
+    if not ok then log("MOVE error: " .. tostring(err)) end
+end)
+
 gameLoop(250, function()
     do
         -- (spawn-function hooks retired: they found Survival_SpawnPlayer, and running
@@ -6940,6 +6970,98 @@ do
                 (s.id == b.id and s.look == b.look and s.gear == b.gear and s.look ~= "none/none/none") and "PASS" or "FAIL"))
         end)
     end
+    -- walk test: each player walks in a circle for a few seconds. The joiner's
+    -- steps must match their speed (a step that comes up short means something
+    -- put them back), and each side must end up with the other in the right spot.
+    A.wkWalk = function(secs, done)
+        local w = { t0 = os.clock(), n = 0, back = 0, got = 0, want = 0 }
+        A.wk = w
+        if A.wkHooked then return end
+        A.wkHooked = true
+        RegisterHook(BPC .. "ReceiveTick", function(ctx)
+            local w = A.wk
+            if not w or w.over then return end
+            local ok, err = pcall(function()
+                local p = ctx:get()
+                if p:IsLocallyControlled() ~= true then return end
+                local pc, el = p.Controller, os.clock() - w.t0
+                local dt = StaticFindObject("/Script/Engine.Default__GameplayStatics"):GetWorldDeltaSeconds(UEHelpers.GetWorld())
+                local l, v = p:K2_GetActorLocation(), p.CharacterMovement.Velocity
+                local sp = math.sqrt(v.X * v.X + v.Y * v.Y)
+                if el > 1.5 and el < secs and w.x and sp > 150 then
+                    local f = ((l.X - w.x) * v.X + (l.Y - w.y) * v.Y) / sp
+                    w.n, w.got, w.want = w.n + 1, w.got + f, w.want + sp * dt
+                    if f < sp * dt - 2 then
+                        w.back = w.back + 1
+                        if w.back <= 12 then w.at = (w.at or "") .. (" %d:%.1f/%.1f"):format(w.n, f, sp * dt) end
+                    end
+                end
+                w.x, w.y = l.X, l.Y
+                if el < secs then
+                    local cr = pc:GetControlRotation()
+                    pc:SetControlRotation({ Pitch = cr.Pitch, Yaw = cr.Yaw + 90 * dt, Roll = 0.0 })
+                    local yaw = math.rad(cr.Yaw)
+                    p:AddMovementInput({ X = math.cos(yaw), Y = math.sin(yaw), Z = 0.0 }, 1.0, false)
+                elseif el > secs + 2 then
+                    w.over = true
+                    done(w)
+                end
+            end)
+            if not ok then w.over = true; alog("WK error: " .. tostring(err)) end
+        end)
+    end
+    A.wkOther = function(x, y)   -- how far my copy of the other player is from x, y
+        for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+            if dnValid(p) and p:IsLocallyControlled() == false and dnValid(safe(function() return p.PlayerState end, nil)) then
+                local l = p:K2_GetActorLocation()
+                return math.sqrt((l.X - x) ^ 2 + (l.Y - y) ^ 2)
+            end
+        end
+        return 1e9
+    end
+    A.wkTick = function()
+        local z = A.ztest
+        z.t = z.t + 1
+        z.ph = z.ph or "wait"
+        local ph = fread("sdmp_phase.txt") or ""
+        if z.t == 2 then pcall(function() z.p.bCanBeDamaged = false end) end
+        if z.ph == "wait" and z.t >= 12 and (A.settled(z.p, PJ.idOf(z.p)) or z.t >= 60) then
+            fwrite("sdmp_phase.txt", "walk:joiner"); z.ph = "joiner"
+        elseif z.ph == "joiner" then
+            local x, y = ph:match("^walk:joinerat ([%-%d%.]+) ([%-%d%.]+)")
+            if x then
+                local d = A.wkOther(tonumber(x), tonumber(y))
+                alog(("WK RESULT host has the joiner %.0f units from where they stopped -> %s"):format(d, d < 100 and "PASS" or "FAIL"))
+                z.ph = "host"
+                A.wkWalk(5, function(w) fwrite("sdmp_phase.txt", ("walk:hostat %.1f %.1f"):format(w.x, w.y)) end)
+            end
+        end
+        if z.ph == "host" and ph:find("^walk:end") then
+            alog("WK done")
+            fwrite("sdmp_done.txt", "1"); z.ph = "end"
+        end
+    end
+    A.wkClient = function()
+        local ph = fread("sdmp_phase.txt") or ""
+        if ph:find("^walk:joiner$") and not A.wkOn then
+            A.wkOn = true
+            console("t.MaxFPS 60")   -- where being put back costs the most steps
+            A.wkWalk(7, function(w)
+                local pct = w.n > 0 and w.back / w.n * 100 or 100
+                alog(("WK RESULT(client) %d frames walking, put back on %d (%.0f%%), covered %.0f of %.0f -> %s"):format(
+                    w.n, w.back, pct, w.got, w.want, (w.n > 100 and pct < 10) and "PASS" or "FAIL"))
+                if w.at then alog("WK short steps (frame:moved/expected):" .. w.at) end
+                fwrite("sdmp_phase.txt", ("walk:joinerat %.1f %.1f"):format(w.x, w.y))
+            end)
+        end
+        local x, y = ph:match("^walk:hostat ([%-%d%.]+) ([%-%d%.]+)")
+        if x and not A.wkSeen then
+            A.wkSeen = true
+            local d = A.wkOther(tonumber(x), tonumber(y))
+            alog(("WK RESULT(client) I have the host %.0f units from where they stopped -> %s"):format(d, d < 100 and "PASS" or "FAIL"))
+            fwrite("sdmp_phase.txt", "walk:end")
+        end
+    end
     A.qTick = function()
         local z = A.ztest
         z.t = z.t + 1
@@ -9204,7 +9326,7 @@ do
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
-                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart") and not A.ztest then
+                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" or A.test == "walk") and not A.ztest then
                         A.ztest = { p = p, t = 0 }
                     elseif not A.play then
                         pcall(function() p.bCanBeDamaged = false end)
@@ -9288,7 +9410,7 @@ do
                 fwrite("sdmp_phase.txt", "ok:" .. r .. ":" .. t .. ":" .. ak .. ":" .. hn)
                 alog(("phase: replicate movement %s, server corrections %s"):format(r, t == "on" and "off" or "on"))
             end
-            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or (A.test == "apart" and A.apTick) or A.zTick)() end
+            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or (A.test == "apart" and A.apTick) or (A.test == "walk" and A.wkTick) or A.zTick)() end
             A.serveT = (A.serveT or 0) + 1
             if A.test == "steam" then
                 if A.serveT == 5 then pcall(A.steamProbe3) end
@@ -9407,7 +9529,7 @@ do
                 A.step, A.t = "playing", 0
                 return
             end
-            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" then
+            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" or A.test == "walk" then
                 -- no client-side god: we want the damage to land
                 alog("zombie test: standing still, host drives it")
                 A.step, A.t = "zwait", 0
@@ -9591,6 +9713,7 @@ do
             if A.test == "combat" then pcall(A.cbClient) end
             if A.test == "vehicle" then pcall(A.vhClient) end
             if A.test == "apart" then pcall(A.apClient) end
+            if A.test == "walk" then pcall(A.wkClient) end
             if (fread("sdmp_done.txt") or ""):find("1") or A.t > (A.test == "downed" and 260 or 120) then
                 if A.test == "downed" then DN.census("client final") end
                 A.step, A.t = "finished", 0

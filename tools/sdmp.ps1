@@ -15,7 +15,7 @@ One command instead of copy + double-click + open the log + grep.
   kill                   close every running game instance
 
 Each run's logs are kept in research\stage\runs\<time>-<test>\ (gitignored).
-Tests: downed door persist well cloth quest loot build pick vehicle skills apart zombie combat
+Tests: downed door persist well cloth quest loot build pick vehicle skills apart walk zombie combat
 (combat and loot have hand-only halves; steam needs Steam and runs host only).
 #>
 param(
@@ -39,7 +39,7 @@ $ProcName = "SurrounDead-Win64-Shipping"
 
 # Tests the suite runs by default. Order: quick + independent first; downed
 # last because dying empties the test joiner's inventory.
-$SuiteTests = @("door", "well", "cloth", "quest", "build", "persist", "pick", "vehicle", "skills", "apart", "zombie", "loot", "downed")
+$SuiteTests = @("walk", "door", "well", "cloth", "quest", "build", "persist", "pick", "vehicle", "skills", "apart", "zombie", "loot", "downed")
 
 function Say($msg, $color = "Gray") { Write-Host $msg -ForegroundColor $color }
 

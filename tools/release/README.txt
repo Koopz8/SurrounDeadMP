@@ -73,7 +73,6 @@ WHAT WORKS
 
 KNOWN ISSUES
 ------------
-  - Some movement stutter on the joiner's side. Lower graphics settings help.
   - Everything above has been tested on one PC running two copies of the
     game, not yet by two people on two PCs. Please report what breaks.
   - The joiner's character lives in the host's game, so it only comes back

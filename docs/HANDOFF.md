@@ -101,7 +101,11 @@ UFunctions, so UE4SS Lua can call them. That's the session layer. Not yet used.
 
 ## Open problems
 
-### 1. Client movement stutters — narrowed to the client, cause still open
+### 1. Client movement stutters - FIXED 2026-12-23
+
+The cause was the capsule's own component replication: see "Joiner's walking
+stutter" at the end of this file. What follows is the old investigation; its
+guesses (two games on one GPU, a client-only hitch) were wrong.
 
 Measured with `sdmp_snaptrace` (per frame, from `BP_PlayerCharacter_C:ReceiveTick`)
 and a host-side twin (`HT:` lines) tracing the server's copy of the client.
@@ -1249,3 +1253,44 @@ inventory starts empty.
   Which item goes missing is not known yet.
 
 Released 2026-12-22 on Nexus as the main-file update of 0.1.10 (0.1.10 archived).
+
+## Joiner's walking stutter (2026-12-23, 9900K, not released yet)
+
+**Cause.** `BP_PlayerCharacter`'s `CapsuleComponent` has component replication
+on. The capsule is the root, so its `RelativeLocation` is the character's
+position, and the host was sending it as a plain property on top of the
+character movement system. The movement system leaves the owning player's own
+position alone; the plain property doesn't. Every update put the joiner back to
+where the host last had them, with velocity untouched. That's why it never
+showed up as a server correction, and why trusting the client didn't help.
+
+**Fix.** `CS.capsuleFix` (host, every 1 s) turns `bReplicates` off on the class
+default's capsule, for characters spawned later, and calls
+`SetIsReplicated(false)` on capsules that already have it on. Only the host
+needs it. `ReplicatedMovement` still carries positions to everyone else.
+
+**Measured** (joiner walking in a circle, 60 fps, about 4 s of steps):
+
+| | Steps put back | Distance covered vs speed |
+|---|---|---|
+| Capsule replication on, no lag | 70 | 64% |
+| Off (switched live, same session) | 0 | 100% |
+| On again | 66 | 65% |
+| Old build, lag relay | 49 / 54 / 38 | 84 / 92 / 75% |
+| Fixed build, lag relay | 20 / 2 / 1 / 0 / 0 / 0 | 88 / 98 / 99 / 100 / 100 / 100% |
+
+The relay was 40-60 ms each way with 1% loss. The 20 was nearly all one freeze
+of about 0.3 s. It didn't come back in the next five walks; cause not known.
+At 30 fps the old behaviour was much weaker (5 steps), which fits the old notes.
+
+- Test: `walk`, first in the suite. The joiner walks and counts short steps at
+  60 fps, then each side checks it has the other in the right spot. It fails
+  with the fix off (29% of steps) and passes with it on (0%).
+- `tools/lagrelay.py <listen> <target> <one-way ms> <jitter ms> <loss %>` sits
+  between the two games. `lagrelay.py 7778 7777 40 20 1`, then start the joiner
+  with `-sdmpplay=join:127.0.0.1:7778`.
+- `Flashlight` and `SpringArmFlashlight` on the player also replicate
+  themselves. Not looked into; they don't move the character.
+- A host started with `-nullrhi` never gets past the main menu step, so it's no
+  use for tests.
+- Suite 2026-12-23: 14/14, `cloth` included.
