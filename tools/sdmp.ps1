@@ -15,7 +15,7 @@ One command instead of copy + double-click + open the log + grep.
   kill                   close every running game instance
 
 Each run's logs are kept in research\stage\runs\<time>-<test>\ (gitignored).
-Tests: downed door persist well cloth quest loot build pick vehicle skills apart walk zombie combat
+Tests: downed door persist well cloth quest loot build pick vehicle skills apart walk bunker zombie combat
 (combat and loot have hand-only halves; steam needs Steam and runs host only).
 #>
 param(
@@ -39,7 +39,7 @@ $ProcName = "SurrounDead-Win64-Shipping"
 
 # Tests the suite runs by default. Order: quick + independent first; downed
 # last because dying empties the test joiner's inventory.
-$SuiteTests = @("walk", "door", "well", "cloth", "quest", "build", "persist", "pick", "vehicle", "skills", "apart", "zombie", "loot", "downed")
+$SuiteTests = @("walk", "door", "bunker", "well", "cloth", "quest", "build", "persist", "pick", "vehicle", "skills", "apart", "zombie", "loot", "downed")
 
 function Say($msg, $color = "Gray") { Write-Host $msg -ForegroundColor $color }
 
@@ -113,7 +113,36 @@ function Read-Results($dir) {
     return $out
 }
 
+# The test joiner's save: the .sav in the game's save folder plus a small text
+# file next to the mod. The cloth test only means something from one state (boots
+# on, no shirt, a jacket in the pocket), so it starts from a kept copy in
+# research\stage\fixtures\cloth and the joiner's own save goes back afterwards.
+# No copy there: the test runs from whatever the last test left.
+$ClothFixture = Join-Path $RunsDir "..\fixtures\cloth"
+function Copy-JoinerSave([string]$from, [string]$to) {
+    $id = "SDMP-$env:COMPUTERNAME-$env:USERNAME"
+    $live = @{ "SDMP_$id.sav" = "$env:LOCALAPPDATA\SurrounDead\Saved\SaveGames"; "sdmp_save_$id.txt" = $ModDir }
+    foreach ($f in $live.Keys) {
+        $src = Join-Path $(if ($from) { $from } else { $live[$f] }) $f
+        $dst = Join-Path $(if ($to) { $to } else { $live[$f] }) $f
+        if (Test-Path -LiteralPath $src) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+        }
+    }
+}
+
 function Invoke-Test([string]$name, [bool]$stay) {
+    if ($name -ne "cloth" -or $stay -or -not (Test-Path $ClothFixture)) { return (Invoke-TestRun $name $stay) }
+    Stop-Game
+    $keep = Join-Path $RunsDir "..\fixtures\before-cloth"
+    Copy-JoinerSave "" $keep
+    Copy-JoinerSave $ClothFixture ""
+    try { return (Invoke-TestRun $name $stay) }
+    finally { Copy-JoinerSave $keep "" }
+}
+
+function Invoke-TestRun([string]$name, [bool]$stay) {
     Invoke-Deploy
     Stop-Game
     Reset-Handoff

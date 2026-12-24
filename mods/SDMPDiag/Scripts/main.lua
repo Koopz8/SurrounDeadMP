@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.12-beta"
+local SDMP_VERSION = "0.1.13-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -2316,7 +2316,7 @@ local ZA = { next = {}, tick = 0, plays = 0, logged = 0, sndErr = false, last = 
 -- guess when to swing (stopped + close), which looked off. Now the host tags
 -- every real swing on the zombie's AnimRootMotionTranslationScale - a float
 -- the engine already replicates to everyone watching that zombie - as
--- 1 + (flip * 500 + montage index) / 1e6. Joiners play exactly that montage
+-- 1 + N * 2^-23 (see ZA.pack). Joiners play exactly that montage
 -- when the value changes. (A 0.05 % root-motion scale change does nothing
 -- visible on the host.)
 -- Attack montage list: AttackMontage (array of montages) until the 2026-11
@@ -2384,7 +2384,7 @@ pcall(function()
         if not idx then return end   -- not an attack (hit reaction, death...)
         local k = z:GetAddress()
         ZA.cnt[k] = 1 - (ZA.cnt[k] or 0)
-        local v = 1.0 + (zaBase(z) + ZA.cnt[k] * 500 + idx) / 1e6
+        local v = ZA.pack(z, ZA.cnt[k] * 500 + idx)
         pcall(function() z.AnimRootMotionTranslationScale = v end)
         pcall(function() StaticFindObject("/Script/NetCore.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
         pcall(function() z:ForceNetUpdate() end)
@@ -2430,9 +2430,11 @@ end
 -- Crawlers: each machine rolls its own zombie archetypes at spawn, so the
 -- same zombie could crawl for the host and walk for the joiner, or the other
 -- way round (and then sit half in the ground, see zaCrawlerFeet). The host
--- puts the real state in the swing signal's thousands digit: 1000 = walks,
--- 3000 = crawls (0 = not marked yet). Joiners copy what makes a crawler: the
--- capsule half height, the locomotion blendspace and the mesh height.
+-- puts the real state in the swing signal: base 1000 = walks, 3000 = crawls
+-- (0 = not marked yet). Joiners copy what makes a crawler: the capsule half
+-- height, the locomotion blendspace and the mesh height.
+-- Sizes work the same way: since 0.8.0c every zombie's mesh gets a random
+-- width and height at spawn, and each machine rolled its own.
 ZA.ok = function(o) return o ~= nil and safe(function() return o:IsValid() end, false) == true end
 ZA.CRAWL_BS = "/Game/AI/Zombies/CrawlerAILocomotion.CrawlerAILocomotion"
 ZA.walkBS = {}
@@ -2443,6 +2445,40 @@ end
 function zaBase(z)
     return zaLow(z) and 3000 or 1000
 end
+-- The signal, N in 1 + N * 2^-23 (exact in a float, and never more than 3.2 %):
+--   bits 0-4 montage index, 5 swing flip, 6 crawls, 7 marked,
+--   8-12 mesh height, 13-17 mesh width (0 = unknown, 1-31 = 0.80 to 1.25)
+ZA.SZ0, ZA.SZ1 = 0.80, 1.25
+ZA.meshSize = function(z)
+    local sc = safe(function() return z.Mesh.RelativeScale3D end, nil)
+    local w, h = safe(function() return sc.X end, nil), safe(function() return sc.Z end, nil)
+    if type(w) == "number" and type(h) == "number" then return w, h end
+end
+ZA.pack = function(z, swing)
+    local function sz(f)
+        if not f or f < ZA.SZ0 or f > ZA.SZ1 then return 0 end
+        return 1 + math.floor((f - ZA.SZ0) / (ZA.SZ1 - ZA.SZ0) * 30 + 0.5)
+    end
+    local w, h = ZA.meshSize(z)
+    local N = (swing % 500) % 32 + (swing >= 500 and 32 or 0) + (zaBase(z) == 3000 and 64 or 0) + 128
+        + sz(h) * 256 + sz(w) * 8192
+    return 1.0 + N / 8388608
+end
+ZA.unpack = function(v)   -- swing, base, width, height
+    local N = math.floor((v - 1.0) * 8388608 + 0.5)
+    if N < 0 or N >= 262144 then return 0, 0 end
+    local function sz(n) return n > 0 and ZA.SZ0 + (n - 1) / 30 * (ZA.SZ1 - ZA.SZ0) or nil end
+    return N % 32 + (N // 32 % 2) * 500, N // 128 % 2 == 0 and 0 or (N // 64 % 2 == 1 and 3000 or 1000),
+        sz(N // 8192), sz(N // 256 % 32)
+end
+ZA.syncSize = function(z, w, h)
+    if not (w and h) then return end
+    local x, y = ZA.meshSize(z)
+    if not x or (math.abs(x - w) < 0.003 and math.abs(y - h) < 0.003) then return end
+    local ok = pcall(function() z.Mesh:SetRelativeScale3D({ X = w, Y = w, Z = h }) end)
+    ZA.szN = (ZA.szN or 0) + 1
+    if ZA.szN <= 3 then log(("ZA: zombie size %.2f x %.2f -> the host's %.2f x %.2f %s"):format(x, y, w, h, tostring(ok))) end
+end
 function zaHostMarkCrawlers()
     ZA.mt = (ZA.mt or 0) + 1
     if ZA.mt % 4 ~= 0 then return end   -- once a second
@@ -2451,11 +2487,9 @@ function zaHostMarkCrawlers()
         if ZA.ok(z) then
             local v = safe(function() return z.AnimRootMotionTranslationScale end, nil)
             if type(v) == "number" then
-                local code = math.floor((v - 1.0) * 1e6 + 0.5)
-                local swing = code % 1000
-                local base = zaBase(z)
-                if code - swing ~= base then
-                    pcall(function() z.AnimRootMotionTranslationScale = 1.0 + (base + swing) / 1e6 end)
+                local want = ZA.pack(z, (ZA.unpack(v)))
+                if math.abs(want - v) > 5e-8 then
+                    pcall(function() z.AnimRootMotionTranslationScale = want end)
                     helper = helper or StaticFindObject("/Script/NetCore.Default__NetPushModelHelpers")
                     pcall(function() helper:MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
                     pcall(function() z:ForceNetUpdate() end)
@@ -2566,9 +2600,9 @@ local function zombieSwingMirror()
                 -- the host's swing signal
                 local sv = safe(function() return z.AnimRootMotionTranslationScale end, nil)
                 if type(sv) == "number" then
-                    local code = math.floor((sv - 1.0) * 1e6 + 0.5)
-                    local swing = code % 1000
-                    pcall(zaSyncCrawl, z, key, code - swing)
+                    local swing, base, zw, zh = ZA.unpack(sv)
+                    pcall(zaSyncCrawl, z, key, base)
+                    pcall(ZA.syncSize, z, zw, zh)
                     local prev = ZA.last[key]
                     ZA.last[key] = swing
                     if prev and swing ~= prev and swing > 0 and not dead then
@@ -4213,7 +4247,9 @@ local DR = {
                 "BP_LaboratorySlidingDoor_C", "BP_LaboratorySecureDoors_C", "BP_LaboratoryEntranceDoors_C",
                 "Buildable_WoodenDoor_C", "Buildable_WoodenDoor2_C", "Buildable_BarricadedMetalDoor_C",
                 "Buildable_BunkerDoor_C", "Buildable_GarageDoor_C", "Buildable_WoodenGate_C",
-                "Buildable_WoodenWallDoor_C", "Buildable_WoodenWallDoor2_C" },
+                "Buildable_WoodenWallDoor_C", "Buildable_WoodenWallDoor2_C",
+                "Buildable_GarageDoor2_C", "BP_DoubleBunkerDoor_C", "BP_BunkerGarageDoors_C", "BP_LargeBunkerEntrance_C",
+                "BP_LargeBunkerEntrance_Small_C" },
     path = {
         BP_LockedDoor_C = "/Game/Blueprints/Other/Doors/BP_LockedDoor",
         BP_KeycardDoor_C = "/Game/Blueprints/Other/Doors/BP_KeycardDoor",
@@ -4243,7 +4279,12 @@ local DR = {
                BP_KeypadDoor_C = true,
                Buildable_WoodenDoor_C = true, Buildable_WoodenDoor2_C = true, Buildable_BarricadedMetalDoor_C = true,
                Buildable_BunkerDoor_C = true, Buildable_GarageDoor_C = true, Buildable_WoodenGate_C = true,
-               Buildable_WoodenWallDoor_C = true, Buildable_WoodenWallDoor2_C = true },
+               Buildable_WoodenWallDoor_C = true, Buildable_WoodenWallDoor2_C = true,
+               Buildable_GarageDoor2_C = true,
+               -- opened by a BP_BunkerScanner: the scanner reaches the host, but the
+               -- doors themselves never sent anything back to the joiner
+               BP_DoubleBunkerDoor_C = true, BP_BunkerGarageDoors_C = true, BP_LargeBunkerEntrance_C = true,
+               BP_LargeBunkerEntrance_Small_C = true },
     rep = {}, t = 0, hooked = false, fwd = 0, rx = 0,
     stateFlags = { "Closed?", "IsClosed", "Closed", "IsOpen?", "Open?", "IsOpen", "DoorOpen?" },
 }
@@ -6677,6 +6718,97 @@ do
         elseif z.t == 34 then
             alog("DOOR RESULT: " .. tostring(z.res))
             fwrite("sdmp_done.txt", "1")
+        end
+    end
+    -- Bunker doors + zombie sizes: both at a bunker, the joiner uses scanners
+    -- that need no keycard, and must see the doors open on their own screen
+    -- (the garage doors' scanner is linked to nothing in 0.8.0c, and the small
+    -- entrance's scanners do nothing for a host on their own either, so the
+    -- host opens those two directly)
+    A.BK = { { "BP_DoubleBunkerDoor_C", -133900, 35300, 640 }, { "BP_BunkerGarageDoors_C", -129950, 39300, -200, host = true },
+             { "BP_LargeBunkerEntrance_C", -56450, 216040, 1100 }, { "BP_LargeBunkerEntrance_Small_C", -55380, 214940, 120, host = true } }
+    A.bkDoor = function(cn, l)
+        local best, bd
+        for _, d in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            local q = dnValid(d) and safe(function() return d:K2_GetActorLocation() end, nil)
+            local e = q and (q.X - l[2])^2 + (q.Y - l[3])^2
+            if e and (not bd or e < bd) then best, bd = d, e end
+        end
+        return best
+    end
+    A.bkTick = function()
+        local z = A.ztest
+        z.t = z.t + 1
+        local step = math.floor((z.t - 4) / 18) + 1
+        local at, l = (z.t - 4) % 18, A.BK[step]
+        if z.t < 4 then return end
+        if l then
+            if at == 0 then
+                for i, p in ipairs({ myPawn(), z.p }) do
+                    pcall(function() p.bCanBeDamaged = false end)
+                    pcall(function() p:K2_TeleportTo({ X = l[2] + i * 60, Y = l[3], Z = l[4] }, { Pitch = 0, Yaw = 0, Roll = 0 }) end)
+                end
+            elseif at == 8 then fwrite("sdmp_phase.txt", "bunker" .. step)
+            elseif at == 10 and l.host then
+                local d = A.bkDoor(l[1], l)
+                alog("BK: host opens " .. l[1] .. " -> " .. tostring(pcall(function() d:CallInteractOnObject() end)))
+            elseif at == 16 then
+                local d = A.bkDoor(l[1], l)
+                alog(("BK: host has %s open=%s pose: %s"):format(l[1], tostring(d and DR.isOpen(d)), d and DR.pose(d) or "none"))
+            end
+        elseif step == #A.BK + 1 and at == 0 then
+            local out = {}
+            for _, zb in ipairs(CS_allZombies()) do pcall(function()
+                local q, s2 = zb:K2_GetActorLocation(), zb.Mesh.RelativeScale3D
+                out[#out + 1] = ("%.0f %.0f %.3f %.3f"):format(q.X, q.Y, s2.X, s2.Z)
+            end) end
+            fwrite("sdmp_zsize.txt", table.concat(out, "\n"))
+            fwrite("sdmp_phase.txt", "bunkerz")
+        elseif step == #A.BK + 1 and at == 12 then
+            alog("BK done"); fwrite("sdmp_done.txt", "1")
+        end
+    end
+    A.bkClient = function()
+        local ph = fread("sdmp_phase.txt") or ""
+        if ph == "" or ph == A.bkPh then return end
+        A.bkPh = ph
+        local step = tonumber(ph:match("^bunker(%d)$"))
+        local l = step and A.BK[step]
+        if l then
+            local me, d = myPawn(), A.bkDoor(l[1], l)
+            if not d then alog("BK RESULT(client) no " .. l[1] .. " here -> FAIL"); return end
+            local before, used = DR.pose(d), "none"
+            for _, s2 in ipairs(not l.host and safe(function() return FindAllOf("BP_BunkerScanner_C") end, nil) or {}) do
+                local mine = false
+                pcall(function() s2.ListeningActor:ForEach(function(_, e)   -- some links are empty
+                    local a = e:get()
+                    if dnValid(a) and a:GetAddress() == d:GetAddress() then mine = true end
+                end) end)
+                if used == "none" and mine and s2["KeycardRequired?"] == false then
+                    local ok = pcall(function() s2:OnExecuteInteract(me, { TagName = FName("Jig.InteractOptions.Option1") }) end)
+                    used = s2:GetFName():ToString() .. " " .. tostring(ok)
+                end
+            end
+            gameDelay(6000, function()
+                local now = DR.pose(d)
+                alog(("BK RESULT(client) %s: scanner %s, my door %s -> %s -> %s"):format(l[1], used, before, now, now ~= before and "PASS" or "FAIL"))
+            end)
+        elseif ph == "bunkerz" then
+            local seen, same = 0, 0
+            for hx, hy, w, h in (fread("sdmp_zsize.txt") or ""):gmatch("(%S+) (%S+) (%S+) (%S+)") do
+                local best, bd = nil, 60 * 60   -- nearest one only: zombies crowd together
+                for _, zb in ipairs(CS_allZombies()) do pcall(function()
+                    local q = zb:K2_GetActorLocation()
+                    local e = (q.X - hx)^2 + (q.Y - hy)^2
+                    if e < bd and hx ~= "0" then best, bd = zb, e end
+                end) end
+                if best then pcall(function()
+                    local s2 = best.Mesh.RelativeScale3D
+                    seen = seen + 1
+                    if math.abs(s2.X - w) < 0.012 and math.abs(s2.Z - h) < 0.012 then same = same + 1 end
+                end) end
+            end
+            alog(("BK RESULT(client) zombies the host's size: %d of %d -> %s"):format(same, seen, seen >= 3 and same >= seen * 0.9 and "PASS" or "FAIL"))
         end
     end
     A.doorClient = function()
@@ -9326,7 +9458,7 @@ do
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
-                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" or A.test == "walk") and not A.ztest then
+                    if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" or A.test == "walk" or A.test == "bunker") and not A.ztest then
                         A.ztest = { p = p, t = 0 }
                     elseif not A.play then
                         pcall(function() p.bCanBeDamaged = false end)
@@ -9410,7 +9542,7 @@ do
                 fwrite("sdmp_phase.txt", "ok:" .. r .. ":" .. t .. ":" .. ak .. ":" .. hn)
                 alog(("phase: replicate movement %s, server corrections %s"):format(r, t == "on" and "off" or "on"))
             end
-            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or (A.test == "apart" and A.apTick) or (A.test == "walk" and A.wkTick) or A.zTick)() end
+            if A.ztest then (A.test == "downed" and A.dTick or (A.test == "door" and A.doorTick) or (A.test == "persist" and A.persistTick) or (A.test == "well" and A.wellTick) or (A.test == "loot" and A.lootTick) or (A.test == "build" and A.buildTick) or (A.test == "pick" and A.pkTick) or (A.test == "combat" and A.cbTick) or (A.test == "vehicle" and A.vhTick) or (A.test == "skills" and A.skTick) or (A.test == "cloth" and A.clTick) or (A.test == "quest" and A.qTick) or (A.test == "apart" and A.apTick) or (A.test == "walk" and A.wkTick) or (A.test == "bunker" and A.bkTick) or A.zTick)() end
             A.serveT = (A.serveT or 0) + 1
             if A.test == "steam" then
                 if A.serveT == 5 then pcall(A.steamProbe3) end
@@ -9529,7 +9661,7 @@ do
                 A.step, A.t = "playing", 0
                 return
             end
-            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" or A.test == "walk" then
+            if A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" or A.test == "walk" or A.test == "bunker" then
                 -- no client-side god: we want the damage to land
                 alog("zombie test: standing still, host drives it")
                 A.step, A.t = "zwait", 0
@@ -9706,6 +9838,7 @@ do
             if A.test == "door" then pcall(A.doorClient) end
             if A.test == "well" then pcall(A.wellClient) end
             if A.test == "cloth" then pcall(A.clClient) end
+            if A.test == "bunker" then pcall(A.bkClient) end
             if A.test == "quest" then pcall(A.qClient); pcall(A.qClient2) end
             if A.test == "loot" then pcall(A.lootClient) end
             if A.test == "build" then pcall(A.buildClient) end

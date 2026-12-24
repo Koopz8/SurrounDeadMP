@@ -1300,3 +1300,59 @@ At 30 fps the old behaviour was much weaker (5 steps), which fits the old notes.
 
 Released 2026-12-23 on Nexus as the main-file update of 0.1.11 (0.1.11 archived,
 stutter line taken out of the known issues). Built from claude/walking-stutter.
+
+## SurrounDead 0.8.0c (build 27632406, 2026-12-23) and 0.1.13-beta
+
+The game updated from build 26730515. 0.1.12-beta still worked on it: suite
+13/14, `cloth` failing the known way. A pak index diff shows 372 changed files,
+among them BP_PlayerCharacter, BP_MasterZombie, BP_ZombieBoss, MenuWidget and
+BP_VehicleMaster. The old exe, pak and saves are kept in
+`C:\Users\mason\dev\surroundead-builds\26730515`, with `pakdiff.py` next to it
+(lists added, removed and changed files between two paks).
+
+**Fixed**
+
+- **Bunker doors stayed shut for the joiner.** They're opened by a
+  `BP_BunkerScanner`, which reaches the host and calls `CallInteractOnObject` on
+  the doors it's linked to. The doors don't replicate, so only the host saw them
+  move. Seen on `BP_DoubleBunkerDoor_C` on 0.8.0c; the mod never listed those
+  doors, so older versions most likely had it too. Now in `DR.classes`:
+  DoubleBunkerDoor, LargeBunkerEntrance, LargeBunkerEntrance_Small (its own
+  class, not a child) and the new BunkerGarageDoors.
+- **Zombie sizes differed.** New in 0.8.0c: `RandomScale` gives each zombie mesh
+  a random width and height, rolled separately on each machine. The host's size
+  now rides in the swing signal (`AnimRootMotionTranslationScale`), next to the
+  swing and the crawl flag. That float was already in use, so anything else that
+  needs to go in it must go through `ZA.pack` / `ZA.unpack`.
+- `Buildable_GarageDoor2_C` (the new taller garage door) added to the door list.
+  Powered, it opens and closes for both when the joiner uses it, same as the
+  old one. Garage doors do nothing without power.
+- **`cloth` test.** Right after taking a shirt off, a picked-up jacket goes in
+  the pocket (slot 22) or is refused, never on. The host's own character is
+  refused the same way, so it isn't a joiner problem (not checked without the mod). A jacket goes straight on for a joiner who loaded in with
+  no shirt and that pocket full, so the result depended on what the last run left
+  in the save. `sdmp.ps1` now starts it from a kept joiner save in
+  `research/stage/fixtures/cloth` (not in git) and puts the old save back after.
+  To make that copy on another PC: with both games up, take the joiner's shirt
+  and jeans off, have them pick up one jacket (it goes to slot 22), `PJ.save`
+  them right then, and copy the .sav and `sdmp_save_*.txt` there. The save should
+  say items=2 (boots and jacket). Copying the save a failed `cloth` run leaves
+  behind did not work: it said items=4 and the test failed from it.
+
+**Checked, fine:** the joiner can start the seasonal trader's dialogue (the
+host starts it like for any BP_TraderMaster).
+
+**Looks like the game, not us (0.8.0c):** both scanners by the new bunker
+garage doors (BP_BunkerScanner_C_2 and _9) have an empty link, and using the
+keycard-free one as the host opens nothing. BP_BunkerScanner_C_3 at the small
+entrance opens nothing for the host either. Not checked in a game without the mod.
+
+**Not checked:** scanners that need a keycard, used by the joiner.
+
+- Test: `bunker`, in the suite. Four kinds of bunker door, then zombie sizes.
+- Results for 0.1.13-beta on 0.8.0c: one full suite run, 13 of 15. `bunker` failed
+  on its own zombie comparison (it compared neighbours) and `cloth` as above. Both
+  were fixed in the tests and rerun alone: bunker PASS (4 door kinds, 21 of 21
+  zombies), cloth PASS twice in a row. The full suite was not run again after that.
+- UE4SS: calling `GetFName()` on an empty entry of an object array crashes the
+  game, and pcall doesn't catch it. Check `IsValid()` first.
