@@ -3885,6 +3885,18 @@ local function pressAnyKeySweep()
         end
     end
     if not joiner then return end
+    -- The host's game unloads the MainMenu level when it starts playing; a
+    -- joiner's never did. Its sky (stuck at 9:00) kept lighting the world, so
+    -- the joiner had daylight at night, and drew two skies. Unload it too.
+    if PAK.t % 8 == 0 then
+        for _, lv in ipairs(safe(function() return FindAllOf("LevelStreamingDynamic") end, nil) or {}) do
+            if dnValid(lv) and safe(function() return lv.bShouldBeLoaded end, false)
+               and safe(function() return lv:GetWorldAssetPackageFName():ToString() end, ""):find("/Levels/MainMenu$") then
+                local ok = pcall(function() lv:SetShouldBeVisible(false); lv:SetShouldBeLoaded(false) end)
+                log("UI: unloaded the main menu's level (its daylight stayed on) -> " .. tostring(ok))
+            end
+        end
+    end
     local gone = 0
     for _, w in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
         if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
@@ -4609,6 +4621,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.DLG then gameDelay(50, function() pcall(BD.NPC.rx, who, u) end); return end
     if u.A == BD.OPEN then gameDelay(50, function() pcall(BD.NPC.openRx, who, u) end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
+    if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.PK_SKILL or u.A == BD.PK_TREE then
         local ok, err = pcall(PK.rx, who, u)
         if not ok then log("PK: " .. tostring(err):sub(1, 150)) end
@@ -4736,8 +4749,54 @@ BD.condition = function(me, g)
     end
     return worn or any
 end
+-- Some things put an item straight into the player's own inventory with
+-- JigTryAddItemSomewhere (Rip Clothing: the cloth). On a joiner that only
+-- happens on their screen: the host never hears of the item, so it can't be
+-- moved, used or saved. Take it off the joiner's screen again and have the
+-- host add it, which then shows up on both sides.
+BD.ADD = 0x53444144
+BD.addedHere = function(jig, da, n)
+    local me = safe(function() return dnLocalPC().Pawn end, nil)
+    if dnIsHost() or not (dnValid(me) and dnValid(jig) and dnValid(da)) then return end
+    if safe(function() return me.BP_JigMultiplayer:GetAddress() end, 0) ~= jig:GetAddress() then return end
+    local want, slot = da:GetAddress(), nil
+    for _, w in ipairs(safe(function() return FindAllOf("JSI_Slot_C") end, nil) or {}) do
+        if dnValid(w) and (tonumber(w.ItemCount) or 0) >= n and safe(function() return w.JigDataAsset:GetAddress() end, 0) == want
+           and dnValid(safe(function() return w.ContainerMother end, nil)) and not BD.oldSlot(me, w)
+           and safe(function() return w.ContainerMother:GetFName():ToString() end, "") ~= "MainContainer" then slot = w end
+    end
+    local ok, err = true, ""
+    if slot then
+        local all = (tonumber(slot.ItemCount) or 0) <= n
+        ok, err = pcall(function()
+            slot:RemoveCount(n, true, true, {}, {})
+            if all then slot:RemoveFromJSIParent({}) end
+        end)
+    end
+    local sent = bdForward(me, me.BP_JigMultiplayer, { A = BD.ADD, B = bdHash(bdPath(da)), C = n, D = 0 })
+    log(("PJ: got %s x%d in my own game only - asked the host for it -> %s (off my screen: %s %s)"):format(
+        bdPath(da):match("([%w_]+)$") or "?", n, tostring(sent), slot and tostring(ok) or "not found", tostring(err or ""):sub(1, 100)))
+end
+BD.addRx = function(who, u)
+    local da, n = BD.daByHash(u.B), math.max(1, math.min(100, u.C))
+    if not dnValid(da) then log(("PJ: can't find the item a joiner made (hash %d)"):format(u.B)); return end
+    local got = BD.PJ.giveBack(who, { { da = da, n = n } })
+    log(("PJ: joiner made %s x%d -> %s"):format(bdPath(da):match("([%w_]+)$") or "?", n, got > 0 and "added" or "FAILED"))
+end
 BD.gearTick = function()
     if dnIsHost() then return end
+    if not BD.addHooked and dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then
+        BD.addHooked = true
+        local ok, err = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count)
+            local j, d = safe(function() return comp:get() end, nil), safe(function() return item:get() end, nil)
+            local n = tonumber(safe(function() return count:get() end, 1)) or 1
+            gameDelay(100, function()
+                local good, e = pcall(BD.addedHere, j, d, math.max(1, n))
+                if not good then log("PJ: " .. tostring(e):sub(1, 200)) end
+            end)
+        end)
+        log("PJ: own-inventory hook -> " .. tostring(ok) .. " " .. tostring(err or ""):sub(1, 100))
+    end
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
@@ -5910,6 +5969,7 @@ end
 -- persisttest: a fresh body got 28 of 29 items and its clothes back and kept
 -- them (the odd one out was a duplicate of an item the host still had).
 local PJ = { st = {}, t = 0, said = {}, enabled = true }
+BD.PJ = PJ   -- for BD.addRx, which is above this line
 CS.PJ = PJ
 local function pjDir()
     local src = debug.getinfo(1, "S").source or ""
@@ -8531,11 +8591,19 @@ do
             if dnValid(p) and not p:IsLocallyControlled() and dnValid(p.Controller) then
                 local t = {}
                 for _, it in ipairs(PJ.contents(p)) do t[#t + 1] = PJ.gkey(it.g) end
+                t[#t + 1] = "end"   -- so the joiner can tell an empty list from a half-written file
                 fwrite("sdmp_joiner_items.txt", table.concat(t, "\n"))
             end
         end
     end)
     A.gearCheck = function(last)
+        local list = fread("sdmp_joiner_items.txt") or ""
+        if not list:find("end", 1, true) and (A.gearWait or 0) < 20 then   -- the host is just writing it
+            A.gearWait = (A.gearWait or 0) + 1
+            gameDelay(300, function() A.gearCheck(last) end)
+            return
+        end
+        A.gearWait = nil
         local me = myPawn()
         local hud, map, dur = "no HUD", "no map", "nothing with a condition"
         for _, w in ipairs(FindAllOf("BP_Ingame_C") or {}) do
@@ -8558,8 +8626,7 @@ do
         -- everything on my screen has to be in the host's copy of my inventory
         -- and the other way round (the host writes its list every second)
         local host, mine, extra, missing, n = {}, {}, {}, 0, 0
-        local list = fread("sdmp_joiner_items.txt") or ""
-        for k in list:gmatch("[^\r\n]+") do host[k] = true end
+        for k in list:gmatch("[^\r\n]+") do if k ~= "end" then host[k] = true end end
         for _, w in ipairs(FindAllOf("JSI_Slot_C") or {}) do
             local da = dnValid(w) and safe(function() return w.JigDataAsset end, nil)
             local cm = dnValid(da) and safe(function() return w.ContainerMother end, nil)

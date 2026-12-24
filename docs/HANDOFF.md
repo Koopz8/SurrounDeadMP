@@ -1453,3 +1453,22 @@ Reproduced on one PC, same line: host presses New, first-time joiner.
   widgets (hidden). The current one is `BP_JigMultiplayer.InventoryWidgetRef`.
   `BD.oldSlot` skips the old ones, so a worn-out weapon from before a death
   can't be taken for the new one, and the item check doesn't trip on them.
+- **Follow-up from the same players (still on 0.1.15):** hosting from a loaded
+  save didn't help, because the friend's 0-item save from the first session was
+  loaded again (host side 0 containers, rags on the joiner's screen, clothes
+  picked up but not worn). Reproduced on 0.1.15 with a save made that way. On
+  0.1.16 the same save starts over with the kit. Checked by hand as the joiner:
+  search and take from a container, helmet on, read a book, pick up the host's
+  dropped trousers (worn at once with bare legs), move, drop.
+- **Joiner had daylight at night:** the MainMenu level stayed loaded on a joiner
+  and its sky is stuck at 9:00. `pressAnyKeySweep` now unloads it, like the
+  host's game does. (0.1.15 and older drew both skies.)
+- **Rip Clothing:** gives the cloth with `JigTryAddItemSomewhere`, which on a
+  joiner only changes their own screen. `BD.addedHere` takes it off again and
+  sends `BD.ADD`; the host adds it (`BD.addRx`). Anything else that uses that
+  function on a joiner goes the same way. Logged as `PJ: got ... in my own game`.
+- Never call `SERVER_RequestData` from a joiner: in a test session the host's
+  copy of the joiner was empty after it.
+- Suite with these: 14 of 15; `persist` failed only because the item check read
+  `sdmp_joiner_items.txt` while the host was writing it. The list now ends with
+  `end` and the check waits for it. `persist` and `downed` pass after that.
