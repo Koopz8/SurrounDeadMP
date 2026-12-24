@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.13-beta"
+local SDMP_VERSION = "0.1.14-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -245,7 +245,7 @@ RegisterConsoleCommandHandler("sdmp_diag", function()
     return true
 end)
 
-log("SurrounDead Co-op " .. SDMP_VERSION .. " loaded. Main menu: F7 = host, F8 = join (see config.txt).")
+log("SurrounDead Co-op " .. SDMP_VERSION .. " loaded. Main menu: F7 = host, F8 = join.")
 
 -- One line of net state. F8, or `sdmp_net`. For checking whether a listen
 -- server actually came up, or whether a connect landed, without the full dump.
@@ -9373,9 +9373,9 @@ do
                 end
                 if A.pt then fwrite("sdmp_ready.txt", "1") end
             elseif A.play then
-                alog("hosting - friends join with F8 (your IP as join_ip in their config.txt)")
+                alog("hosting - friends join with F8")
                 pcall(CS.clearPressAnyKey)
-                pcall(dnNotify, "Co-op: you're hosting. Friends put your IP in their config.txt and press F8 (UDP port 7777)", myPawn())
+                pcall(A.LN.hostMsg)
                 if A.pt then fwrite("sdmp_ready.txt", "1") end
             else
                 -- test runs shouldn't end with the host dead in a ditch
@@ -9633,6 +9633,17 @@ do
                 console("open " .. addr)
             end
             A.t = A.t + 1
+            if A.play and not A.rejoin and not A.useSteam and A.t > 5 then
+                -- no answer: we sit on the black Entry map, or the engine has
+                -- already dropped us back on the menu
+                local w = UEHelpers.GetWorld()
+                local wn = dnValid(w) and safe(function() return w:GetFName():ToString() end, "?") or "?"
+                local nd = dnValid(w) and safe(function() return w.NetDriver end, nil)
+                local on = dnValid(nd) and dnValid(safe(function() return nd.ServerConnection end, nil))
+                A.offMap = (wn ~= "Entry" and wn ~= "?" and not on) and (A.offMap or 0) + 1 or 0
+                if wn == "Entry" and A.t >= 40 then A.LN.giveUp("no answer"); return end
+                if A.offMap >= 3 then A.LN.giveUp("dropped back to " .. wn); return end
+            end
             if A.t > (A.rejoin and 480 or 120) then
                 alog("FAIL: never got a pawn after " .. (A.rejoin and "8" or "2") .. " min"); A.step = "dead"
                 if A.play then pcall(dnNotify, "Couldn't join - check the IP and that the host's UDP port 7777 is open", UEHelpers.GetPlayerController()) end
@@ -9655,6 +9666,7 @@ do
             buildUI()
             if A.play then
                 alog("joined - playing")
+                if A.LN.saveIp then fwrite("sdmp_last_ip.txt", A.LN.saveIp .. "\n"); A.LN.saveIp = nil end
                 pcall(CS.clearPressAnyKey)
                 gameDelay(3000, function() pcall(CS.clearPressAnyKey) end)
                 gameDelay(2000, function() pcall(dnNotify, "Joined the host's game", myPawn()) end)
@@ -10025,6 +10037,14 @@ do
         local pm = cl:match("%-sdmpplay=(%S+)")
         if pm and not A.role then
             if pm == "host" then A.startPlay("host", nil)
+            elseif pm == "f8" then   -- the same as pressing F8 once the main menu is up
+                local n = 0
+                gameLoop(1000, function()
+                    n = A.LN.menuUp() and n + 1 or 0
+                    if n < 5 then return false end
+                    A.LN.join()
+                    return true
+                end)
             else
                 local addr = pm:match("^join:(.+)$")
                 if addr then A.startPlay("client", addr) end
@@ -10048,6 +10068,7 @@ do
         if A.looping then return end
         A.looping = true
         gameLoop(1000, function()
+            if A.play and A.role == "host" and not A.useSteam then pcall(A.LN.hosting) end
             local ok, err = pcall(A.role == "host" and hostTick or clientTick)
             if not ok then alog("tick error in step " .. A.step .. ": " .. tostring(err)) end
             if A.step == "dead" and A.quit then A.step = "quit"; console("quit") end
@@ -10170,6 +10191,193 @@ do
         A.startLoop()
     end
     A.startPlay = startPlay
+
+    -- ------------------------------------------------- joining without an IP
+    -- F8 asks the network for a co-op game (sdmp_lan.dll, native/sdmp_lan.c)
+    -- and joins it. Nobody answers: an IP the player copied, then join_ip from
+    -- config.txt, then the last IP that worked. None of those: say what to do.
+    -- If the dll can't be loaded, only join_ip and the last IP are left.
+    local LN = { fn = {} }
+    A.LN = LN
+    LN.call = function(name)
+        local f = LN.fn[name]
+        if f == nil then
+            local ok, a, b = pcall(package.loadlib, (modDir() .. "/sdmp_lan.dll"):gsub("/", "\\"), "sdmp_" .. name)
+            f = ok and a or false
+            LN.fn[name] = f
+            if not f then log("LN: sdmp_lan.dll: " .. tostring(ok and b or a)) end
+        end
+        return f and pcall(f) or false
+    end
+    LN.say = function(txt, secs)
+        log("LN: " .. txt)
+        pcall(dnNotify, txt, myPawn() or UEHelpers.GetPlayerController(), secs or 8.0)
+    end
+    -- host, every second: answer searches, and say whether we can be joined yet
+    LN.hosting = function()
+        local line = SDMP_VERSION .. (A.step == "serving" and " ready" or " loading")
+        if line ~= LN.line then LN.line = line; fwrite("sdmp_lan_host.txt", line .. "\n") end
+        LN.call("host")
+    end
+    -- the addresses a friend could use, most useful first
+    LN.myIps = function()
+        if not LN.call("ips") then return {} end
+        local vpn, lan = {}, {}
+        for ip, gw, desc in (fread("sdmp_lan_ips.txt") or ""):gmatch("([%d%.]+)\t(%d)\t([^\r\n]*)") do
+            local a, b = ip:match("^(%d+)%.(%d+)")
+            a, b = tonumber(a), tonumber(b)
+            local d = desc:lower()
+            local v = (a == 26 or d:find("radmin")) and "Radmin VPN" or d:find("zerotier") and "ZeroTier"
+                or (a == 100 and b >= 64 and b <= 127 or d:find("tailscale")) and "Tailscale"
+                or (a == 25 or d:find("hamachi")) and "Hamachi"
+            if v then vpn[#vpn + 1] = ip .. " (" .. v .. ")"
+            elseif gw == "1" and a ~= 169 then lan[#lan + 1] = ip .. " (only on your network)" end
+        end
+        for _, x in ipairs(lan) do vpn[#vpn + 1] = x end
+        return vpn
+    end
+    -- two messages: one is a single line on screen and would run off the side.
+    -- The newest goes on top, so the main one comes last
+    LN.hostMsg = function()
+        local ips = LN.myIps()
+        if #ips > 0 then LN.say("Not found that way? They copy your IP, then press F8: " .. table.concat(ips, ", ", 1, math.min(#ips, 3)), 20.0) end
+        LN.say("Co-op: you're hosting. Friends on your network just press F8 in their main menu", 20.0)
+    end
+    LN.usable = function(ip)
+        ip = (ip or ""):match("^%s*(.-)%s*$")
+        if ip == "" or ip:find("^127%.0%.0%.1") or ip:lower() == "localhost" then return nil end
+        return ip
+    end
+    LN.target = function()
+        local clip = LN.call("clip") and LN.usable(fread("sdmp_lan_clip.txt")) or nil
+        if clip then return clip, "the IP you copied" end
+        local cfg = LN.usable(A.cfg.join_ip)
+        if cfg then return cfg, "join_ip in config.txt" end
+        local last = LN.usable(fread("sdmp_last_ip.txt"))
+        if last then return last, "the last IP that worked" end
+    end
+    LN.found = function(txt, target)
+        local best
+        for ip, ver, state in txt:gmatch("([%d%.]+)\t(%S+) (%a+)") do
+            local h = { ip = ip, ver = ver, ready = state == "ready" }
+            if target and target:match("^[^:]+") == ip then h.ip = target; return h end
+            if not best or (h.ready and not best.ready) then best = h end
+        end
+        return best
+    end
+    LN.inMenu = function()
+        local pc = dnLocalPC()
+        return not dnValid(pc and safe(function() return pc.Pawn end, nil))
+    end
+    LN.join = function()
+        if LN.busy then log("LN: already looking"); return end
+        local cfg = A.cfg.join_ip or ""
+        if cfg:lower():find("^steam%.") then startPlay("client", cfg); return end
+        pcall(A.steamNetDecide)
+        if A.steamNetBlocked then startPlay("client", cfg); return end   -- says to restart first
+        local target, from = LN.target()
+        -- nothing can be shown on the black screen in between, so say it first
+        local function go(addr, txt)
+            LN.say(txt .. " The screen goes black for a bit")
+            LN.busy = true
+            gameDelay(3000, function()
+                LN.busy = nil
+                if not A.looping and LN.inMenu() then startPlay("client", addr) end
+            end)
+        end
+        local function direct()
+            if target then
+                LN.saveIp = target
+                go(target, "Joining " .. target .. " (" .. from .. ").")
+            elseif not LN.fn.find then
+                LN.say("sdmp_lan.dll is missing or blocked, so F8 can't look for your friend. Install the mod again, or put their IP in config.txt as join_ip", 14.0)
+                LN.busy = nil
+            else
+                LN.say("No co-op game found on your network. Is your friend hosting (F7)? If they're somewhere else, get the IP on their screen, copy it, then press F8 again", 14.0)
+                LN.busy = nil
+            end
+        end
+        local function look()
+            os.remove(fpath("sdmp_lan_found.txt"))
+            fwrite("sdmp_lan_target.txt", (target or ""):match("^([%d%.]*)") .. "\n")
+            return LN.call("find")
+        end
+        if not look() then direct(); return end
+        LN.busy = true
+        LN.say("Looking for your friend's game...", 3.0)
+        local t, waited, told, misses = 0, 0, nil, 0
+        gameLoop(250, function()
+            local ok, stop = pcall(function()
+                t = t + 1
+                if A.looping or not LN.inMenu() then LN.busy = nil; return true end   -- they started something else
+                if LN.again then
+                    if t < LN.again then return false end
+                    LN.again, t = nil, 0
+                    look()
+                    return false
+                end
+                local txt = fread("sdmp_lan_found.txt")
+                if not (txt and txt:find("^done")) then
+                    if t < 20 then return false end
+                    log("LN: the search never finished")
+                    txt = "done\n"
+                end
+                local h = LN.found(txt, target)
+                if not h then
+                    -- one that was loading can miss a search while its game is busy
+                    misses = misses + 1
+                    if told and misses < 10 then LN.again, t = 4, 0; return false end
+                    direct(); return true
+                end
+                misses = 0
+                log(("LN: found %s version %s %s"):format(h.ip, h.ver, h.ready and "ready" or "loading"))
+                if h.ver ~= SDMP_VERSION then
+                    LN.say(("Your friend's co-op mod is a different version. You have %s, they have %s. You both need the same one"):format(SDMP_VERSION, h.ver), 14.0)
+                    LN.busy = nil
+                    return true
+                end
+                if h.ready then
+                    LN.saveIp = nil
+                    go(h.ip, "Found your friend's game, joining.")
+                    return true
+                end
+                waited = waited + 1
+                if not told or waited % 12 == 0 then
+                    told = true
+                    LN.say("Found your friend's game. They're still loading in, you'll join by yourself when they're ready", 10.0)
+                end
+                LN.again, t = 8, 0
+                return false
+            end)
+            if not ok then log("LN: " .. tostring(stop)); LN.busy = nil; stop = true end
+            if stop then LN.again = nil end
+            return stop
+        end)
+    end
+    -- main menu (or its "press any key" screen) up and done loading
+    LN.menuUp = function()
+        local up = false
+        for _, l in ipairs(safe(function() return FindAllOf("MainMenu_C") end, nil) or {}) do if l:IsValid() then up = true end end
+        for _, w in ipairs(safe(function() return FindAllOf("LoadingScreenWidget_C") end, nil) or {}) do
+            if w:IsValid() and safe(function() return w:IsInViewport() end, false) then up = false end
+        end
+        return up
+    end
+    -- the join didn't work: back to the main menu, and say so there
+    LN.giveUp = function(why)
+        local addr = tostring(A.joinAddr)
+        alog("FAIL: couldn't join " .. addr .. " (" .. why .. ") - back to the main menu")
+        A.step = "dead"
+        local w = safe(function() return UEHelpers.GetWorld():GetFName():ToString() end, "?")
+        if w == "Entry" then console("open PersistentLevel") end
+        local n = 0
+        gameLoop(1000, function()
+            n = n + 1
+            if not LN.menuUp() and n < 60 then return false end
+            LN.say("Couldn't join " .. addr .. ". Check that your friend is in their game, that the IP is right, and that UDP port 7777 is open on their side", 14.0)
+            return true
+        end)
+    end
     RegisterConsoleCommandHandler("sdmp_host", function()
         ExecuteInGameThread(function() startPlay("host", nil) end)
         return true
@@ -10185,28 +10393,30 @@ do
     end)
 
     -- Settings file next to the mod (made with defaults the first time):
-    --   join_ip         who F8 joins
+    --   join_ip         who F8 joins when it can't find a host itself
     --   friendly_fire   players can hurt each other (default off)
     --   bleed_out_seconds / revive_seconds
     local CFG_DEFAULT = [[
 # SurrounDead Co-op settings. Lines starting with # are ignored.
 #
-# In the main menu: F7 = host a game, F8 = join the game at join_ip.
-# The host needs UDP port 7777 forwarded on their router (or use a LAN /
-# virtual LAN like Radmin VPN, ZeroTier or Tailscale and put that IP here).
+# In the main menu: F7 = host a game, F8 = join one.
+# On the same network F8 finds the host by itself. Otherwise copy the IP from
+# the host's screen and press F8. You don't need to change anything in here.
+# Over the internet the host needs UDP port 7777 forwarded on their router, or
+# you both use a virtual LAN like Radmin VPN, ZeroTier or Tailscale.
 
 # How friends reach you when you host (F7):
 #   steam = through Steam, no port forwarding. Start the game from Steam.
 #           Friends click "Join Game" on your Steam profile, or accept your
 #           invite (press F9 while hosting). Their game must be closed when
 #           they click it - Steam starts it and joins you.
-#   ip    = they put your IP in join_ip and press F8 (needs UDP 7777
-#           forwarded, or a virtual LAN like Radmin VPN, ZeroTier, Tailscale)
+#   ip    = they press F8 (see above)
 connection=ip
 
-# IP address of the friend you're joining (add :port if they changed it).
+# Optional: an IP for F8 to use when it finds nobody on your network and you
+# haven't copied one (add :port if they changed it).
 # steam.<their Steam id> also works and goes through Steam.
-join_ip=127.0.0.1
+join_ip=
 
 # can players hurt each other?
 friendly_fire=false
@@ -10222,7 +10432,7 @@ joiner_saves=true
 # extra logging for bug reports (sdmp_host.log / sdmp_client.log)
 debug=false
 ]]
-    A.cfg = { join_ip = "127.0.0.1", friendly_fire = "false", bleed_out_seconds = "60", revive_seconds = "5" }
+    A.cfg = { join_ip = "", friendly_fire = "false", bleed_out_seconds = "60", revive_seconds = "5" }
     local function loadCfg()
         local txt = fread("config.txt")
         if not txt then fwrite("config.txt", CFG_DEFAULT); txt = CFG_DEFAULT end
@@ -10257,9 +10467,7 @@ debug=false
             if A.looping then log("SDMP: co-op is already running"); return end
             if not inMenu() then log("SDMP: F8 joins from the main menu"); return end
             pcall(loadCfg)
-            local ip = A.cfg.join_ip
-            if not ip or ip == "" then log("SDMP: set join_ip in config.txt first"); return end
-            startPlay("client", ip)
+            LN.join()
         end)
     end)
     RegisterKeyBind(Key.F9, function()

@@ -49,6 +49,7 @@ function Invoke-Deploy {
     if (-not (Test-Path $Exe)) { throw "Game not found at $Exe (pass -GameDir)" }
     New-Item -ItemType Directory -Force -Path (Split-Path $DstLua) | Out-Null
     Copy-Item -LiteralPath $SrcLua -Destination $DstLua -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "release\sdmp_lan.dll") -Destination $ModDir -Force
     $a = Get-Hash $SrcLua; $b = Get-Hash $DstLua
     if ($a -ne $b) { throw "Deploy hash mismatch: repo $a, game $b" }
     $ver = (Select-String -LiteralPath $SrcLua -Pattern 'local SDMP_VERSION = "([^"]+)"' |

@@ -6,7 +6,7 @@ The zip extracts straight into SurrounDead/Binaries/Win64 and contains:
   dwmapi.dll + ue4ss/UE4SS.dll   UE4SS loader (UE4SS v4.0.0 release zip, tools/UE4SS-v4.0.0.zip)
   ue4ss/UE4SS-settings.ini       our settings (UE 5.6, console off)
   ue4ss/Mods/...                 UE4SS's stock mods + shared libs (UEHelpers)
-  ue4ss/Mods/SurrounDeadCoop/    the mod (Scripts/main.lua + enabled.txt)
+  ue4ss/Mods/SurrounDeadCoop/    the mod (Scripts/main.lua, sdmp_lan.dll, enabled.txt)
   SurrounDeadCoop-README.txt
 """
 import os
@@ -44,6 +44,7 @@ with zipfile.ZipFile(UE4SS_ZIP) as uz, zipfile.ZipFile(out, "w", zipfile.ZIP_DEF
             z.writestr(name, uz.read(name))
     z.write(SETTINGS, "ue4ss/UE4SS-settings.ini")
     z.writestr("ue4ss/Mods/%s/Scripts/main.lua" % MOD, src)
+    z.write(os.path.join(TOOLS, "release", "sdmp_lan.dll"), "ue4ss/Mods/%s/sdmp_lan.dll" % MOD)
     z.writestr("ue4ss/Mods/%s/enabled.txt" % MOD, "")
     z.write(README, "%s-README.txt" % MOD)
 

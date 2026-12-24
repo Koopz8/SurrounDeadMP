@@ -1358,3 +1358,28 @@ entrance opens nothing for the host either. Not checked in a game without the mo
   game, and pcall doesn't catch it. Check `IsValid()` first.
 - Released 2026-12-23 on Nexus as the main-file update of 0.1.12 (0.1.12 archived,
   changelog on the Logs tab).
+
+## F8 without an IP (0.1.14-beta)
+
+A player's friend sat on a black screen because join_ip was still 127.0.0.1.
+Mason asked for joining to be easier. Everything is in `A.LN` in main.lua.
+
+- **`sdmp_lan.dll`** (source `native/sdmp_lan.c`, build with `native\build.bat`,
+  the built file is kept in `tools/release`). UE4SS's Lua has no sockets.
+  main.lua loads it with `package.loadlib`; the functions never touch the Lua
+  state (UE4SS doesn't export the Lua API) and answer through `sdmp_lan_*.txt`
+  files in the mod folder. A host answers searches on UDP 7779 with its version
+  and `ready` or `loading`.
+- **F8 order:** a host that answers, then an IP on the clipboard (only if that's
+  all there is on it), then join_ip (127.0.0.1 counts as not set), then
+  `sdmp_last_ip.txt`, the last typed IP that worked. None: a message.
+- Different versions: says both and doesn't join. Host still loading: waits.
+- No answer: the engine drops back to the menu by itself after about 20 s; we
+  then say why. Nothing can be drawn on the black Entry map, so the notice about
+  it comes before.
+- Notifications are one line and don't wrap: keep them under about 165 characters.
+- Test it with `-sdmpplay=f8` (same as pressing F8 once the menu is up).
+- Tried with two games on the 9900K, where the host answers on 127.0.0.1. **Not
+  checked:** two real PCs, Windows Firewall on the host, any virtual LAN.
+- Full suite on 0.1.14-beta: 15 of 15, plus F8 runs: host up first, host still
+  loading, no host, wrong IP, other version, dll missing, join by IP.

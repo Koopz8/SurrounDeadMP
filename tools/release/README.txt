@@ -1,4 +1,4 @@
-SurrounDead Co-op  -  v0.1.13-beta
+SurrounDead Co-op  -  v0.1.14-beta
 ===================================
 
 Two-player co-op for SurrounDead. One player hosts their save, a friend
@@ -33,15 +33,23 @@ PLAYING
 -------
 Host:
   - In the main menu press F7, then Continue or Load your save as usual.
-  - Your friend needs your IP address. On the same network use your local
-    IP (192.168.x.x). Over the internet either forward UDP port 7777 on your
-    router to your PC, or both install a virtual LAN (Radmin VPN, ZeroTier,
-    Tailscale...) and use the IP it gives you.
 
-Joiner:
-  - Open ue4ss\Mods\SurrounDeadCoop\config.txt, set  join_ip=  to the
-    host's IP and save it.
-  - Wait until the host is in game, then press F8 in the main menu.
+Joiner, on the same network as the host:
+  - Press F8 in the main menu. The mod finds the host and joins. If they're
+    still loading in, it waits and joins when they're ready.
+  - If Windows asks the host whether SurrounDead may use the network, the
+    host has to allow it.
+
+Joiner, somewhere else:
+  - Over the internet the host either forwards UDP port 7777 on their router
+    to their PC, or you both install a virtual LAN (Radmin VPN, ZeroTier,
+    Tailscale...).
+  - With a virtual LAN try F8 first, it may find the host by itself. If not,
+    the host sees their IP on screen when they get in game and sends it to
+    you: copy it (just the IP) and press F8 in the main menu.
+  - With a forwarded port the host sends you their public IP instead. The one
+    on their screen only works on their own network.
+  - An IP that worked is remembered, so next time just press F8.
 
 
 WHAT WORKS
@@ -76,14 +84,13 @@ KNOWN ISSUES
   - Everything above has been tested on one PC running two copies of the
     game, not yet by two people on two PCs. Please report what breaks.
   - The joiner's character lives in the host's game, so it only comes back
-    when joining that same host. Joining needs the host's IP, no Steam
-    invites yet.
+    when joining that same host. No Steam invites yet.
   - If the host leaves, the joiner is sent back to the main menu.
 
 
 SETTINGS (config.txt)
 ---------------------
-  join_ip=127.0.0.1        who F8 joins
+  join_ip=                 optional: who F8 joins when it can't find a host
   friendly_fire=false      can players hurt each other
   bleed_out_seconds=60     time before a downed player dies
   revive_seconds=5         how long a revive takes
