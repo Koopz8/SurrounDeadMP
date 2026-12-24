@@ -1356,3 +1356,5 @@ entrance opens nothing for the host either. Not checked in a game without the mo
   zombies), cloth PASS twice in a row. The full suite was not run again after that.
 - UE4SS: calling `GetFName()` on an empty entry of an object array crashes the
   game, and pcall doesn't catch it. Check `IsValid()` first.
+- Released 2026-12-23 on Nexus as the main-file update of 0.1.12 (0.1.12 archived,
+  changelog on the Logs tab).
