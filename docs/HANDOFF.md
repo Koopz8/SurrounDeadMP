@@ -1499,3 +1499,5 @@ frames 50 -> 22 ms. Both games on one 9900K, so other PCs will differ.
 Connection ruled out here: over the relay at 80-120 ms each way with 2% loss the
 joiner walks 99-101% of the expected distance, and the host sends ~13 KB/s.
 - Suite 2026-12-24: 15 of 15 with these changes.
+- Released 2026-12-24 on Nexus (main file, 0.1.16 archived) and in Discord
+  #surroundead-releases with the @SurrounDead ping.
