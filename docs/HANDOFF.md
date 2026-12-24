@@ -1411,3 +1411,6 @@ separate causes, all on the joiner's side:
   test until it's fixed. It isn't in the suite.
 - Seen, not fixed: the health bar over a zombie stays full on the joiner's screen
   while the zombie does lose health on the host.
+- Released 2026-12-24 on Nexus (main file, 0.1.14 archived) and in Discord
+  #surroundead-releases with the @SurrounDead ping. Suite 15 of 15 (downed rerun
+  after its new check was moved to 10 s after the respawn).
