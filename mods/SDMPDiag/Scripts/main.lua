@@ -2,9 +2,24 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.16-beta"
+local SDMP_VERSION = "0.1.17-beta"
 
 local UEHelpers = require("UEHelpers")
+-- GetPlayerController searches every object in the game, and GetWorld goes
+-- through it. The mod asks dozens of times a second (~0.5 ms each, twice that
+-- on a slow PC), so keep the answer for 50 ms.
+do
+    local find, pc, at = UEHelpers.GetPlayerController, nil, -1
+    UEHelpers.GetPlayerController = function()
+        local now = os.clock()
+        if pc and now - at < 0.05 and now >= at then
+            local ok, v = pcall(function() return pc:IsValid() end)
+            if ok and v then return pc end
+        end
+        pc, at = find(), now
+        return pc
+    end
+end
 
 -- Both test instances write the same UE4SS.log, and the second one to start
 -- wipes it, so each instance also keeps its own sdmp_<role>.log next to the mod
@@ -2395,7 +2410,7 @@ pcall(function()
         ZA.cnt[k] = 1 - (ZA.cnt[k] or 0)
         local v = ZA.pack(z, ZA.cnt[k] * 500 + idx)
         pcall(function() z.AnimRootMotionTranslationScale = v end)
-        pcall(function() StaticFindObject("/Script/NetCore.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
+        pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
         pcall(function() z:ForceNetUpdate() end)
         ZA.events = ZA.events + 1
         if ZA.events <= 3 then log(("ZA: host swing %d tagged (montage %d)"):format(ZA.events, idx)) end
@@ -2499,7 +2514,7 @@ function zaHostMarkCrawlers()
                 local want = ZA.pack(z, (ZA.unpack(v)))
                 if math.abs(want - v) > 5e-8 then
                     pcall(function() z.AnimRootMotionTranslationScale = want end)
-                    helper = helper or StaticFindObject("/Script/NetCore.Default__NetPushModelHelpers")
+                    helper = helper or StaticFindObject("/Script/Engine.Default__NetPushModelHelpers")
                     pcall(function() helper:MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
                     pcall(function() z:ForceNetUpdate() end)
                 end
@@ -2778,7 +2793,7 @@ local function dnPublish(p, v)
     if safe(function() return ps.Score end, -1) == v then return end
     pcall(function() ps.Score = v end)
     pcall(function()
-        StaticFindObject("/Script/NetCore.Default__NetPushModelHelpers"):MarkPropertyDirty(ps, FName("Score"))
+        StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(ps, FName("Score"))
     end)
 end
 DN.isDown = function(p)
@@ -3451,7 +3466,20 @@ QP.hook = function()
             if QP.off then return end
             local cn = QP.caller or ""
             QP.caller = nil
-            local ok2, r = pcall(QP.pick, cn)
+            -- the journal asks 4 times a frame, open or not, and working it out
+            -- took a joiner ~1 ms each time: keep its answer for a quarter second
+            local ok2, r
+            if cn:find("Journal") then
+                local k, now = QP.kept, os.clock()
+                if k and k.cn == cn and now - k.t < 0.25 and now >= k.t and (k.r == nil or dnValid(k.r)) then
+                    ok2, r = true, k.r
+                else
+                    ok2, r = pcall(QP.pick, cn)
+                    QP.kept = { cn = cn, t = now, r = ok2 and r or nil }
+                end
+            else
+                ok2, r = pcall(QP.pick, cn)
+            end
             if ok2 and r then
                 if rv then pcall(function() rv:set(r) end) end
                 return r
@@ -5279,7 +5307,7 @@ do
     end
 end
 BD.vehKeys = function()
-    if dnIsHost() or not BD.vh.mine then return end
+    if not BD.vh.mine or dnIsHost() then return end   -- in this order: dnIsHost is slow and this runs 50x a second
     local now = os.clock()
     -- the key events fire every frame while held; 0.1 s covers 10+ fps and
     -- lets go of the throttle or steering ~0.1 s sooner than the old 0.15 + 50 ms poll

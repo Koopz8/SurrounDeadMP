@@ -1474,3 +1474,28 @@ Reproduced on one PC, same line: host presses New, first-time joiner.
   `end` and the check waits for it. `persist` and `downed` pass after that.
 - Released 2026-12-24 on Nexus (main file, 0.1.15 archived) and in Discord
   #surroundead-releases with the @SurrounDead ping.
+
+## Only the joiner lags (0.1.17-beta)
+
+Report (x1sander1x on Nexus, version unknown): the player who joins has lag, the
+host doesn't. Profiled every timer and hook in the mod on both sides (a wrapper
+around `gameLoop` and `RegisterHook` summing `os.clock`), 20 s outdoors:
+
+- **Joiner: the mod took 9.5 s of 20.** 6.0 s of it was the post hook on
+  `GetNarrativeComponent`. `Journal_QuestsUI_C` calls it 4 times a frame, open or
+  not, and a joiner has no stored party, so `QP.pick` looked everything up each
+  time (~0.9 ms). The journal's answer is now kept for 0.25 s.
+- **`UEHelpers.GetPlayerController` runs FindAllOf (~0.4 ms)** and `GetWorld` goes
+  through it, so `dnIsHost`/`worldSettled` were slow everywhere. It's wrapped at
+  the top of main.lua and keeps its answer for 50 ms (validity checked).
+- `BD.vehKeys` (every 20 ms) now checks "am I driving" before `dnIsHost`.
+- **Host: one ~28 ms freeze a second.** `StaticFindObject` on a name that doesn't
+  exist takes 28 ms, and `NetPushModelHelpers` was looked up in `/Script/NetCore`;
+  it's in `/Script/Engine`. `MarkPropertyDirty` never ran before this. Never put
+  a lookup that can miss in a repeating timer.
+
+Same light probe before and after: joiner 93 -> 157 fps, host's slowest 1% of
+frames 50 -> 22 ms. Both games on one 9900K, so other PCs will differ.
+Connection ruled out here: over the relay at 80-120 ms each way with 2% loss the
+joiner walks 99-101% of the expected distance, and the host sends ~13 KB/s.
+- Suite 2026-12-24: 15 of 15 with these changes.
