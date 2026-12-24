@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.17-beta"
+local SDMP_VERSION = "0.1.18-beta"
 
 local UEHelpers = require("UEHelpers")
 -- GetPlayerController searches every object in the game, and GetWorld goes
@@ -2472,6 +2472,37 @@ end
 -- The signal, N in 1 + N * 2^-23 (exact in a float, and never more than 3.2 %):
 --   bits 0-4 montage index, 5 swing flip, 6 crawls, 7 marked,
 --   8-12 mesh height, 13-17 mesh width (0 = unknown, 1-31 = 0.80 to 1.25)
+-- A hurt zombie sends its health instead of its size (joiners have copied the
+-- size by then): bit 7 clear, bits 8-17 = 1 + 1022 * health left. Nothing else
+-- tells joiners, so the health bar over a zombie never went down for them.
+ZA.health = function(z)   -- share left (0-1), component, full health
+    local dc = zaHas(z, "DamageComponent") and safe(function() return z.DamageComponent end, nil)
+    if not (dc and ZA.ok(dc)) then return nil end
+    local c = safe(function() return dc.CurrentHealth end, nil)
+    local m = safe(function() return dc.StandardHealthValue end, nil)
+    if type(c) ~= "number" or type(m) ~= "number" or m <= 0 then return nil end
+    return math.max(0, math.min(1, c / m)), dc, m
+end
+-- The game plays a zombie's hurt and death sounds on the host only.
+ZA.cry = function(z, snd, from)
+    if not ZA.ok(snd) then return end
+    local l = safe(function() return z.Mesh:K2_GetComponentLocation() end, nil)
+    if not l then return end
+    pcall(function()
+        StaticFindObject("/Script/Engine.Default__GameplayStatics"):PlaySoundAtLocation(z, snd, l, { Pitch = 0, Yaw = 0, Roll = 0 }, 1.0, 1.0, 0.0, nil, nil, nil, nil)
+    end)
+    ZA.cryN = (ZA.cryN or 0) + 1
+    if ZA.cryN <= 3 then log("ZA: played the zombie's " .. from .. " sound") end
+end
+ZA.syncHealth = function(z, f)
+    if not f then return end
+    local have, dc, m = ZA.health(z)
+    if not have or math.abs(have - f) < 0.0015 then return end
+    pcall(function() dc.CurrentHealth = f * m end)
+    if f < have and f > 0 then ZA.cry(z, safe(function() return dc.DamageSound end, nil), "hurt") end
+    ZA.hpN = (ZA.hpN or 0) + 1
+    if ZA.hpN <= 3 then log(("ZA: zombie health %.0f%% -> the host's %.0f%%"):format(have * 100, f * 100)) end
+end
 ZA.SZ0, ZA.SZ1 = 0.80, 1.25
 ZA.meshSize = function(z)
     local sc = safe(function() return z.Mesh.RelativeScale3D end, nil)
@@ -2484,13 +2515,22 @@ ZA.pack = function(z, swing)
         return 1 + math.floor((f - ZA.SZ0) / (ZA.SZ1 - ZA.SZ0) * 30 + 0.5)
     end
     local w, h = ZA.meshSize(z)
+    local hp = ZA.health(z)
+    if hp and hp < 0.999 then
+        local n = (swing % 500) % 32 + (swing >= 500 and 32 or 0) + (zaBase(z) == 3000 and 64 or 0)
+            + (1 + math.floor(hp * 1022 + 0.5)) * 256
+        return 1.0 + n / 8388608
+    end
     local N = (swing % 500) % 32 + (swing >= 500 and 32 or 0) + (zaBase(z) == 3000 and 64 or 0) + 128
         + sz(h) * 256 + sz(w) * 8192
     return 1.0 + N / 8388608
 end
-ZA.unpack = function(v)   -- swing, base, width, height
+ZA.unpack = function(v)   -- swing, base, width, height, health left
     local N = math.floor((v - 1.0) * 8388608 + 0.5)
     if N < 0 or N >= 262144 then return 0, 0 end
+    if N // 128 % 2 == 0 and N >= 256 then
+        return N % 32 + (N // 32 % 2) * 500, N // 64 % 2 == 1 and 3000 or 1000, nil, nil, (N // 256 - 1) / 1022
+    end
     local function sz(n) return n > 0 and ZA.SZ0 + (n - 1) / 30 * (ZA.SZ1 - ZA.SZ0) or nil end
     return N % 32 + (N // 32 % 2) * 500, N // 128 % 2 == 0 and 0 or (N // 64 % 2 == 1 and 3000 or 1000),
         sz(N // 8192), sz(N // 256 % 32)
@@ -2503,12 +2543,73 @@ ZA.syncSize = function(z, w, h)
     ZA.szN = (ZA.szN or 0) + 1
     if ZA.szN <= 3 then log(("ZA: zombie size %.2f x %.2f -> the host's %.2f x %.2f %s"):format(x, y, w, h, tostring(ok))) end
 end
+-- Bodies. A dead zombie loses its capsule on the host, so its position reads
+-- 0,0,0: "far away", and joiners lost the body about 4 s after the kill, before
+-- anyone could loot it. The host keeps bodies near a joiner on the network, and
+-- the joiner's copy (which stayed standing) falls over by itself.
+ZA.keepBody = function(z)
+    if not (zaHas(z, "IsDead?") and safe(function() return z["IsDead?"] end, false) == true) then return end
+    if safe(function() return z.bAlwaysRelevant end, true) then return end
+    local m = safe(function() return z.Mesh end, nil)
+    if not ZA.ok(m) then return end
+    local l = safe(function() return m:K2_GetComponentLocation() end, nil)
+    if not l then return end
+    for _, p in ipairs(livePlayers(5)) do
+        if ZA.ok(p) and not safe(function() return p:IsLocallyControlled() end, true) then
+            local q = safe(function() return p:K2_GetActorLocation() end, nil)
+            if q and (q.X - l.X)^2 + (q.Y - l.Y)^2 < 15000^2 then
+                pcall(function() z.bAlwaysRelevant = true end)
+                pcall(function() z:ForceNetUpdate() end)
+                ZA.bodyN = (ZA.bodyN or 0) + 1
+                if ZA.bodyN <= 3 then log("ZA: keeping a zombie's body for the joiner") end
+                return
+            end
+        end
+    end
+end
+ZA.fall = function(z, key)
+    ZA.down = ZA.down or {}
+    if ZA.down[key] then return end
+    ZA.down[key] = true
+    -- the game only lets you loot it when this is set, and doesn't send it
+    if zaHas(z, "Dead") then pcall(function() z.Dead = true end) end
+    if ZA.last[key] and zaHas(z, "DeathSound") then ZA.cry(z, safe(function() return z.DeathSound end, nil), "death") end
+    local m = safe(function() return z.Mesh end, nil)
+    if not ZA.ok(m) or safe(function() return m:IsSimulatingPhysics(FName("None")) end, true) then return end
+    local cap = safe(function() return z.CapsuleComponent end, nil)
+    if ZA.ok(cap) then pcall(function() cap:SetCollisionEnabled(0) end) end
+    pcall(function() z.CharacterMovement:DisableMovement() end)
+    -- the host's body: object type 5, blocks these channels and nothing else
+    pcall(function()
+        m:SetCollisionObjectType(5)
+        m:SetCollisionResponseToAllChannels(0)
+        for _, c in ipairs({ 0, 1, 3, 9, 10, 11, 12, 13, 19, 20, 21, 25, 26, 27, 29 }) do m:SetCollisionResponseToChannel(c, 2) end
+    end)
+    pcall(function() m:SetCollisionEnabled(3) end)
+    pcall(function() m:SetAllBodiesSimulatePhysics(true) end)
+    pcall(function() m:SetSimulatePhysics(true) end)
+    ZA.fallN = (ZA.fallN or 0) + 1
+    if ZA.fallN <= 3 then log("ZA: dead zombie falls over -> " .. tostring(safe(function() return m:IsSimulatingPhysics(FName("None")) end, "?"))) end
+end
+-- one zombie's signal, now
+ZA.hurt = function(z)
+    if not ZA.ok(z) then return end
+    pcall(ZA.keepBody, z)
+    local v = safe(function() return z.AnimRootMotionTranslationScale end, nil)
+    if type(v) ~= "number" then return end
+    local want = ZA.pack(z, (ZA.unpack(v)))
+    if math.abs(want - v) <= 5e-8 then return end
+    pcall(function() z.AnimRootMotionTranslationScale = want end)
+    pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
+    pcall(function() z:ForceNetUpdate() end)
+end
 function zaHostMarkCrawlers()
     ZA.mt = (ZA.mt or 0) + 1
     if ZA.mt % 4 ~= 0 then return end   -- once a second
     local helper
     for _, z in ipairs(CS_allZombies()) do
         if ZA.ok(z) then
+            pcall(ZA.keepBody, z)
             local v = safe(function() return z.AnimRootMotionTranslationScale end, nil)
             if type(v) == "number" then
                 local want = ZA.pack(z, (ZA.unpack(v)))
@@ -2609,6 +2710,7 @@ local function zombieSwingMirror()
                 end
                 pcall(zaCrawlerFeet, z, key)
                 local dead = zaHas(z, "IsDead?") and safe(function() return z["IsDead?"] end, false) == true
+                if dead then pcall(ZA.fall, z, key) elseif ZA.down then ZA.down[key] = nil end
                 local zl = safe(function() return z:K2_GetActorLocation() end, nil)
                 st.nz = st.nz + 1
                 if zl then
@@ -2624,9 +2726,10 @@ local function zombieSwingMirror()
                 -- the host's swing signal
                 local sv = safe(function() return z.AnimRootMotionTranslationScale end, nil)
                 if type(sv) == "number" then
-                    local swing, base, zw, zh = ZA.unpack(sv)
+                    local swing, base, zw, zh, hp = ZA.unpack(sv)
                     pcall(zaSyncCrawl, z, key, base)
                     pcall(ZA.syncSize, z, zw, zh)
+                    if zaHas(z, "DamageComponent") then pcall(ZA.syncHealth, z, hp or (base ~= 0 and 1 or nil)) end
                     local prev = ZA.last[key]
                     ZA.last[key] = swing
                     if prev and swing ~= prev and swing > 0 and not dead then
@@ -4159,7 +4262,10 @@ local function dnOnDamage(damaged, dmg, inst, causer)
     if not worldSettled() or not dnIsHost() then return end
     local a = safe(function() return damaged:get() end, nil)
     if not (a and safe(function() return a:IsValid() end, false)) then return end
-    if className(a) ~= "BP_PlayerCharacter_C" then return end
+    if className(a) ~= "BP_PlayerCharacter_C" then
+        if className(a):find("Zombie") then gameDelay(60, function() pcall(ZA.hurt, a) end) end
+        return
+    end
     if safe(function() return a.bCanBeDamaged end, true) == false then return end   -- god mode
     if safe(function() return a["PlayerDead?"] end, false) == true then return end
     local key = safe(function() return a:GetAddress() end, nil)
@@ -4648,6 +4754,8 @@ BD.receive = function(jig, payload)
     if u.A == BD.PICK then gameDelay(50, function() pcall(BD.pickedUp, who, u) end); return end
     if u.A == BD.DLG then gameDelay(50, function() pcall(BD.NPC.rx, who, u) end); return end
     if u.A == BD.OPEN then gameDelay(50, function() pcall(BD.NPC.openRx, who, u) end); return end
+    if u.A == BD.WSTAT then pcall(BD.wstatRx, who, u); return end
+    if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.PK_SKILL or u.A == BD.PK_TREE then
@@ -4856,6 +4964,300 @@ BD.gearTick = function()
     end
 end
 gameLoop(1000, function() pcall(BD.gearTick) end)
+-- A joiner's weapons. Two things are wrong with them:
+-- * The joiner's own copy of the weapon in their hand keeps its collision (the
+--   host's copies have it off), so the game's wall check finds the gun itself
+--   in front of the muzzle: "weapon muzzle blocked", and it won't fire.
+-- * Damage is worked out on the host, and FindStat (guns and melee) looks the
+--   weapon up in the inventory window of player 0 - the host. A joiner's
+--   weapon isn't in it, so every stat was "not found" and each hit did 1
+--   damage. The joiner knows the numbers (they're rolled per item), so it
+--   sends them, and the host answers FindStat with them.
+BD.WSTAT = 0x53445753
+BD.WS = { tags = { "FirearmDamage", "MeleeDamage", "DamageFallOff", "CriticalHitChance", "CriticalHitMultiplier", "StaminaDrain" },
+          got = {}, sent = {}, off = {}, hooked = {} }
+BD.WS.cls = {
+    "/Game/Inventory/Items/Pickups/Weapons/Firearms/BP_FirearmPickup.BP_FirearmPickup_C",
+    "/Game/Inventory/Items/Pickups/Weapons/Melee/BP_MeleePickup.BP_MeleePickup_C",
+}
+BD.wstatRx = function(who, u)
+    local tag = BD.WS.tags[u.B]
+    if not tag then return end
+    local k = who:GetAddress()
+    local t = BD.WS.got[k] or {}
+    BD.WS.got[k] = t
+    t[u.D] = t[u.D] or {}
+    if t[u.D][tag] == nil then log(("WPN: joiner's weapon %s = %.1f"):format(tag, u.C / 1000)) end
+    t[u.D][tag] = u.C / 1000
+end
+-- joiner: the numbers on the item in the equipment window. FindStat finds a
+-- gun only once it has been fired, so the first shot would still do 1 damage.
+BD.WS.slotStats = function(me, w)
+    local da = safe(function() return w.BP_JigPickupComponent.ItemDataAsset:GetAddress() end, nil)
+    if not da then return {} end
+    local out = {}
+    for _, q in ipairs(safe(function() return FindAllOf("JSI_Slot_C") end, nil) or {}) do
+        if dnValid(q) and safe(function() return q.JigDataAsset:GetAddress() end, 0) == da and not BD.oldSlot(me, q) then
+            local worn = (safe(function() return q.ContainerMother:GetFName():ToString() end, "") or ""):find("^C%u") ~= nil
+            local got = {}
+            pcall(function()
+                local st = q.ItemStats
+                for i = 1, #st do
+                    local n = st[i]["STAT_NAME_13_8D9D8D5D48A145FB1BAD6E98C69D0A10"].TagName:ToString():gsub("^Jig%.Stat%.", "")
+                    got[n] = tonumber(st[i]["MaxValue_8_04A5809A498E900862BCCA9A6E412BD7"])
+                end
+            end)
+            if next(got) and (worn or not next(out)) then out = got end
+            if worn and next(got) then break end
+        end
+    end
+    return out
+end
+-- host: runs after FindStat; the parameters are the tag, found, min, max
+BD.WS.answer = function(ctx, tag, found, lo, hi)
+    if not dnIsHost() then return end
+    local w = ctx:get()
+    local o = safe(function() return w:GetOwner() end, nil)
+    if not dnValid(o) or className(o) ~= "BP_PlayerCharacter_C" or safe(function() return o:IsLocallyControlled() end, true) then return end
+    local t = BD.WS.got[o:GetAddress()]
+    t = t and t[bdHash(className(w))]
+    local v = t and t[(tag:get().TagName:ToString():gsub("^Jig%.Stat%.", ""))]
+    if v then found:set(true); lo:set(v); hi:set(v) end
+end
+BD.WS.tick = function()
+    for _, p in ipairs(BD.WS.cls) do
+        if not BD.WS.hooked[p] and dnValid(StaticFindObject(p)) then
+            BD.WS.hooked[p] = true
+            local ok, err = pcall(RegisterHook, p .. ":FindStat", function(ctx, tag, found, lo, hi)
+                local good, e = pcall(BD.WS.answer, ctx, tag, found, lo, hi)
+                if not good and not BD.WS.err then BD.WS.err = true; log("WPN: stat error " .. tostring(e):sub(1, 160)) end
+            end)
+            if p:find("Firearm") then
+                pcall(RegisterHook, p .. ":MC_WeaponEffects", function(ctx)
+                    local good, e = pcall(BD.WS.shot, ctx)
+                    if not good and not BD.WS.serr then BD.WS.serr = true; log("WPN: shot sound error " .. tostring(e):sub(1, 160)) end
+                end)
+            end
+            log(("WPN: stats hook %s -> %s %s"):format(p:match("([%w_]+)$"), tostring(ok), ok and "" or tostring(err):sub(1, 120)))
+        end
+    end
+    if dnIsHost() then return end
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    local a = {}
+    if not pcall(function() me:GetCurrentActiveWeapon(a) end) then return end
+    local w = a.EquippedWeapon
+    if not dnValid(w) then return end
+    local root = safe(function() return w:K2_GetRootComponent() end, nil)
+    if dnValid(root) and (safe(function() return root:GetCollisionEnabled() end, 0) or 0) ~= 0 then
+        local ok = pcall(function() root:SetCollisionEnabled(0) end)
+        BD.WS.offN = (BD.WS.offN or 0) + 1
+        if BD.WS.offN <= 3 then log(("WPN: %s was in the way of its own muzzle, collision off -> %s"):format(className(w), tostring(ok))) end
+    end
+    local gun = false
+    for _, p in ipairs(BD.WS.cls) do
+        local c = StaticFindObject(p)
+        if dnValid(c) and safe(function() return w:IsA(c) end, false) then gun = true end
+    end
+    if not gun then return end
+    -- send new numbers at once, and all of them again every 10 s (the host
+    -- forgets them when the joiner gets a new body)
+    local now, h = os.time(), bdHash(className(w))
+    local again = BD.WS.for_ ~= w:GetAddress() or BD.WS.body ~= me:GetAddress() or now - (BD.WS.at or 0) >= 10
+    if again then BD.WS.sent = {}; BD.WS.for_, BD.WS.body, BD.WS.at = w:GetAddress(), me:GetAddress(), now end
+    local nf, slot = 0, nil
+    for i, tag in ipairs(BD.WS.tags) do
+        local r1, r2, r3 = {}, {}, {}
+        if pcall(function() w:FindStat({ TagName = FName("Jig.Stat." .. tag) }, r1, r2, r3) end) then
+            local v = r1.Found == true and tonumber(r3.MaxValue or r3.MaxStat)
+            if not v and BD.WS.sent[i] == nil then   -- looked up once per weapon, then every 10 s
+                if not slot then slot = again and BD.WS.slotStats(me, w) or {} end
+                v = slot[tag]
+            end
+            if v and BD.WS.sent[i] ~= v then
+                if bdForward(me, me.BP_JigMultiplayer, { A = BD.WSTAT, B = i, C = math.floor(v * 1000 + 0.5), D = h }) then BD.WS.sent[i] = v; nf = nf + 1 end
+            end
+        end
+    end
+    if not next(BD.WS.sent) then BD.WS.at = now - 8 end   -- nothing yet: try again in 2 s
+    if BD.WS.said ~= w:GetAddress() .. (next(BD.WS.sent) and "y" or "n") then
+        BD.WS.said = w:GetAddress() .. (next(BD.WS.sent) and "y" or "n")
+        BD.WS.saidN = (BD.WS.saidN or 0) + 1
+        if BD.WS.saidN <= 12 then log(("WPN: stats of %s -> %d sent"):format(className(w), nf)) end
+    end
+end
+-- Only the shooter's own game plays the shot. Everyone else gets the muzzle
+-- flash (MC_WeaponEffects) without a sound, so play the gun's own shot there.
+BD.WS.shot = function(ctx)
+    local w = ctx:get()
+    local o = safe(function() return w:GetOwner() end, nil)
+    if not dnValid(o) or className(o) ~= "BP_PlayerCharacter_C" or safe(function() return o:IsLocallyControlled() end, true) then return end
+    local c = safe(function() return w.BP_WeaponsPickupComponent end, nil)
+    if not dnValid(c) then return end
+    local sup, a = false, {}
+    pcall(function() c:GetSuppressor(a) end)
+    for _, v in pairs(a) do if v == true then sup = true end end
+    local snd = safe(function() return sup and c.FirearmSuppressedSound or c.FirearmSound end, nil)
+    if not dnValid(snd) then snd = safe(function() return c.FirearmSound end, nil) end
+    local l = safe(function() return w:K2_GetActorLocation() end, nil)
+    if not (dnValid(snd) and l) then return end
+    StaticFindObject("/Script/Engine.Default__GameplayStatics"):PlaySoundAtLocation(w, snd, l, { Pitch = 0, Yaw = 0, Roll = 0 }, 1.0, 1.0, 0.0, nil, nil, nil, nil)
+    BD.WS.shotN = (BD.WS.shotN or 0) + 1
+    if BD.WS.shotN <= 3 then log(("WPN: played another player's shot (%s%s)"):format(className(w), sup and ", suppressed" or "")) end
+end
+-- Grenades. A thrown grenade (bottle, molotov, ...) isn't networked: it only
+-- exists in the thrower's game. Others saw and heard nothing, and a joiner's
+-- grenade hurt nothing, because damage only counts on the host. So every throw
+-- is sent on (kind, place, speed) and thrown again in the other games. The
+-- joiners' copies are for show; the host's does the damage.
+--   joiner -> host: BD.THROW with B = kind, C = speed x | y, D = speed z |
+--     offset from the player (3 x 5 bits, 10 cm steps)
+--   host -> joiners: the oxygen carrier, k = BD.TH.K, 7 values in a row
+BD.THROW = 0x53445448
+BD.TH = { K = 98, kinds = { "Frag", "Molotov", "PipeBomb", "GlassBottle", "NoiseMaker" }, n = 0, rx = {} }
+BD.TH.path = function(i) local n = "BP_Throwable_" .. BD.TH.kinds[i]; return "/Game/Blueprints/Throwables/" .. n .. "." .. n .. "_C" end
+BD.TH.spawn = function(kind, l, v)
+    local pc = dnLocalPC()
+    local cls = BD.TH.kinds[kind] and StaticFindObject(BD.TH.path(kind))
+    if not dnValid(cls) then
+        pcall(LoadAsset, (BD.TH.path(kind):gsub("_C$", "")))
+        cls = StaticFindObject(BD.TH.path(kind))
+    end
+    if not (dnValid(cls) and dnValid(pc)) then log("TH: no class for kind " .. tostring(kind)); return end
+    local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local tr = { Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 }, Translation = l, Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 } }
+    BD.TH.echo = true
+    local a = safe(function() return gs:BeginDeferredActorSpawnFromClass(pc, cls, tr, 1, nil, 0) end, nil)
+    if dnValid(a) then pcall(function() gs:FinishSpawningActor(a, tr, 0) end) end
+    BD.TH.echo = false
+    if not dnValid(a) then log("TH: couldn't make the grenade"); return end
+    local root = safe(function() return a:K2_GetRootComponent() end, nil)
+    local ok = dnValid(root) and pcall(function() root:SetPhysicsLinearVelocity(v, false, FName("None")) end)
+    -- the thrower's game lights the fuse with a call of its own (bottles just
+    -- break when they hit something)
+    local fuse = BD.TH.kinds[kind]
+    if fuse == "Frag" or fuse == "PipeBomb" or fuse == "NoiseMaker" then pcall(function() a[fuse](a) end) end
+    BD.TH.n = BD.TH.n + 1
+    if BD.TH.n <= 5 then log(("TH: another player threw a %s, speed %.0f -> %s"):format(BD.TH.kinds[kind], math.sqrt(v.X^2 + v.Y^2 + v.Z^2), tostring(ok))) end
+end
+-- host: tell the joiners (not the one who threw it)
+BD.TH.tell = function(kind, l, v, but)
+    local vals = { 900000 + kind }
+    for _, x in ipairs({ l.X / 2, l.Y / 2, l.Z / 2, v.X, v.Y, v.Z }) do
+        vals[#vals + 1] = math.max(0, math.min(899999, math.floor(x + 450000.5)))
+    end
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        if dnValid(p) and p:GetAddress() ~= but and safe(function() return p:IsLocallyControlled() end, true) == false
+           and dnValid(safe(function() return p.Controller end, nil)) then
+            for _, x in ipairs(vals) do pcall(function() p:Client_UpdateOxygenUI(PK.OXY - (BD.TH.K * 1000000 + x)) end) end
+        end
+    end
+end
+-- joiner: one value from the host
+BD.TH.gotValue = function(x)
+    x = math.floor(x + 0.5)
+    if x >= 900000 then BD.TH.rx = { x - 900000 }; return end
+    local q = BD.TH.rx
+    if #q == 0 then return end
+    q[#q + 1] = x - 450000
+    if #q < 7 then return end
+    BD.TH.rx = {}
+    gameDelay(20, function() pcall(BD.TH.spawn, q[1], { X = q[2] * 2.0, Y = q[3] * 2.0, Z = q[4] * 2.0 }, { X = q[5] + 0.0, Y = q[6] + 0.0, Z = q[7] + 0.0 }) end)
+end
+-- host: a joiner threw something
+BD.TH.fromJoiner = function(who, u)
+    local function s16(n) n = n & 0xFFFF; return n >= 0x8000 and n - 0x10000 or n end
+    local p = safe(function() return who:K2_GetActorLocation() end, nil)
+    if not p or not BD.TH.kinds[u.B] then return end
+    local v = { X = s16(u.C >> 16) + 0.0, Y = s16(u.C) + 0.0, Z = s16(u.D >> 16) + 0.0 }
+    local o = u.D & 0x7FFF
+    local l = { X = p.X + ((o >> 10) - 16) * 10, Y = p.Y + ((o >> 5 & 31) - 16) * 10, Z = p.Z + ((o & 31) - 16) * 10 }
+    BD.TH.spawn(u.B, l, v)
+    BD.TH.tell(u.B, l, v, who:GetAddress())
+end
+-- something was thrown in this game
+BD.TH.thrown = function(a)
+    local kind
+    local cn = className(a)
+    for i, k in ipairs(BD.TH.kinds) do if cn == "BP_Throwable_" .. k .. "_C" then kind = i end end
+    if not kind then return end
+    -- the game gives it its speed right after making it
+    gameDelay(40, function()
+        if not dnValid(a) then return end
+        local l, v = safe(function() return a:K2_GetActorLocation() end, nil), safe(function() return a:GetVelocity() end, nil)
+        if not (l and v) then return end
+        if dnIsHost() then BD.TH.tell(kind, l, v); return end
+        local pc = dnLocalPC()
+        local me = pc and safe(function() return pc.Pawn end, nil)
+        local p = dnValid(me) and safe(function() return me:K2_GetActorLocation() end, nil)
+        if not p then return end
+        local function s16(n) return math.max(-32767, math.min(32767, math.floor(n + 0.5))) & 0xFFFF end
+        local function off(n) return math.max(0, math.min(31, math.floor(n / 10 + 16.5))) end
+        local function i32(n) return n >= 0x80000000 and n - 0x100000000 or n end
+        bdForward(me, me.BP_JigMultiplayer, { A = BD.THROW, B = kind, C = i32(s16(v.X) << 16 | s16(v.Y)),
+            D = i32(s16(v.Z) << 16 | off(l.X - p.X) << 10 | off(l.Y - p.Y) << 5 | off(l.Z - p.Z)) })
+    end)
+end
+BD.TH.hook = function()
+    local P = "/Game/Blueprints/Throwables/BP_MasterThrowable.BP_MasterThrowable_C"
+    if not dnValid(StaticFindObject(P)) then pcall(LoadAsset, (P:gsub("_C$", ""))) end
+    if not dnValid(StaticFindObject(P)) then return false end
+    local ok = pcall(RegisterHook, P .. ":ReceiveBeginPlay", function(ctx)
+        if BD.TH.echo then return end
+        local a = ctx:get()
+        pcall(BD.TH.thrown, a)
+    end)
+    log("TH: grenade hook -> " .. tostring(ok))
+    return true
+end
+-- Bandages. When a joiner uses one, the host heals them but tells only the
+-- joiner's own game to stop the bleeding (CLIENT_RemoveMedicalEffect). The
+-- host kept its own flag, and that's the one that takes the health, so the
+-- joiner bled on. Clear what the item cures on the host too. (The same goes for
+-- broken bones and the rest: the item names them, "Heavy Bleed" = HeavyBleed?.)
+BD.MED = { cures = { "Bleed?", "HeavyBleed?", "BrokenBone?", "Infection?", "RadiationSickness?" } }
+BD.MED.used = function(p, info)
+    if not dnIsHost() or not dnValid(p) or safe(function() return p:IsLocallyControlled() end, true) then return end
+    local da = safe(function() return info["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"] end, nil)
+    local list = dnValid(da) and safe(function() return da.RemoveMedicalEffects end, nil)
+    if not list then return end
+    local names = {}
+    for i = 1, #list do names[(list[i]:ToString():lower():gsub("[^%a]", ""))] = true end
+    if not next(names) then return end
+    gameDelay(50, function()
+        local m = dnValid(p) and safe(function() return p.MedicalComponent end, nil)
+        if not dnValid(m) then return end
+        for _, f in ipairs(BD.MED.cures) do
+            if names[(f:lower():gsub("[^%a]", ""))] and safe(function() return m[f] end, false) == true then
+                pcall(function() m[f] = false end)
+                pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(m, FName(f)) end)
+                pcall(function() m["OnRep_" .. f](m) end)
+                log(("MED: joiner's item stopped %s on the host"):format(f:gsub("%?", "")))
+            end
+        end
+    end)
+end
+BD.MED.hook = function()
+    if not dnValid(StaticFindObject("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C")) then return false end
+    local ok = pcall(RegisterHook, "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:ConsumeItem", function(ctx, info)
+        pcall(function() BD.MED.used(ctx:get(), info:get()) end)
+    end)
+    log("MED: item hook -> " .. tostring(ok))
+    return true
+end
+gameLoop(400, function()
+    if (BD.MED.tries or 0) < 5 and not BD.MED.on and worldSettled() then
+        BD.MED.tries = (BD.MED.tries or 0) + 1
+        BD.MED.on = safe(BD.MED.hook, false)
+    end
+    if (BD.TH.tries or 0) < 5 and not BD.TH.on and worldSettled() then
+        BD.TH.tries = (BD.TH.tries or 0) + 1
+        BD.TH.on = safe(BD.TH.hook, false)
+    end
+    local ok, e = pcall(BD.WS.tick)
+    if not ok and not BD.WS.terr then BD.WS.terr = true; log("WPN: " .. tostring(e):sub(1, 200)) end
+end)
 BD.sendPicked = function(jig, actor)
     if dnIsHost() or not dnValid(actor) then return end
     local me = safe(function() return jig:GetOwner() end, nil)
@@ -5669,6 +6071,7 @@ PK.hook = function()
         local n = -v + PK.OXY          -- = k * 1e6 + xp * 1000
         local k = math.floor(n / 1000000)
         local xp = (n - k * 1000000) / 1000
+        if k == BD.TH.K then pcall(BD.TH.gotValue, n - k * 1000000) end
         if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
         if k >= WS.K0 and k <= WS.K0 + 5 then pcall(WS.rx, k - WS.K0, n - k * 1000000) end
         local sk = PK.XP[k]

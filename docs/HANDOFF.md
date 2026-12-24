@@ -1501,3 +1501,37 @@ joiner walks 99-101% of the expected distance, and the host sends ~13 KB/s.
 - Suite 2026-12-24: 15 of 15 with these changes.
 - Released 2026-12-24 on Nexus (main file, 0.1.16 archived) and in Discord
   #surroundead-releases with the @SurrounDead ping.
+
+## 0.1.18-beta: combat for the joiner (2026-12-24, x1sander1x's report)
+
+All found and checked with two games on the 9900K, joiner through the relay.
+
+- **"Weapon muzzle blocked":** the joiner's own copy of the held weapon keeps
+  its collision, so `WeaponWallTrace` hit the gun itself. `BD.WS.tick` turns it
+  off. Melee still hits with it off.
+- **1 damage:** damage is worked out on the host, where `FindStat` reads the
+  inventory window of player 0. The joiner sends its weapon's stats
+  (`BD.WSTAT`) and a post hook on `FindStat` answers with them. On the joiner
+  `FindStat` finds a gun only after its first shot, so `BD.WS.slotStats` reads
+  the equipment slot (`ItemStats`) until then.
+- **Zombie health bar:** health isn't replicated. A hurt zombie's
+  `AnimRootMotionTranslationScale` carries the health left (bit 7 clear, bits
+  8-17) instead of its size; `ZA.hurt` sends it 60 ms after the damage.
+- **Bodies disappear:** a dead zombie loses its root on the host, so its
+  position reads 0,0,0 and it stops being relevant. `ZA.keepBody` sets
+  `bAlwaysRelevant` for bodies within 150 m of a joiner. The joiner's copy
+  stayed standing: `ZA.fall` makes it a ragdoll and sets `Dead`, which the game
+  needs for looting. Loot is rolled at death; many bodies are empty.
+- **Silent guns and zombies:** others only get the muzzle flash
+  (`MC_WeaponEffects`); `BD.WS.shot` plays the gun's sound there. Hurt and death
+  sounds play on the host only; `ZA.cry` plays them for the joiner.
+- **Grenades:** throwables aren't networked at all, and a joiner's did no damage.
+  `BD.TH` sends each throw on and the other games throw it again; the host's
+  copy does the damage. Kills with a joiner's grenade count for the host.
+  Only the frag was tested, not molotov, pipe bomb, bottle or noise maker.
+- **Bandages:** the host told only the joiner's game to stop the bleeding.
+  `BD.MED` clears what the item cures on the host too. Tested by setting the
+  bleeding flag on the host, not with a real bite.
+- Melee needs RMB held, then LMB; the machete does its real damage (35).
+- Probe traps: `FName`/component getters on a dead zombie's missing root crash
+  the host.
