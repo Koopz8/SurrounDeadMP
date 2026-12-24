@@ -49,7 +49,9 @@ function Invoke-Deploy {
     if (-not (Test-Path $Exe)) { throw "Game not found at $Exe (pass -GameDir)" }
     New-Item -ItemType Directory -Force -Path (Split-Path $DstLua) | Out-Null
     Copy-Item -LiteralPath $SrcLua -Destination $DstLua -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "release\sdmp_lan.dll") -Destination $ModDir -Force
+    # a crash reporter left over from a crashed game keeps this file locked: only copy a changed one
+    $lan = Join-Path $PSScriptRoot "release\sdmp_lan.dll"; $lanDst = Join-Path $ModDir "sdmp_lan.dll"
+    if (-not (Test-Path $lanDst) -or (Get-FileHash $lan).Hash -ne (Get-FileHash $lanDst).Hash) { Copy-Item -LiteralPath $lan -Destination $lanDst -Force }
     $a = Get-Hash $SrcLua; $b = Get-Hash $DstLua
     if ($a -ne $b) { throw "Deploy hash mismatch: repo $a, game $b" }
     $ver = (Select-String -LiteralPath $SrcLua -Pattern 'local SDMP_VERSION = "([^"]+)"' |
