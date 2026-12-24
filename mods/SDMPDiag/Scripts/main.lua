@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.15-beta"
+local SDMP_VERSION = "0.1.16-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -4687,6 +4687,14 @@ BD.picks = 0
 --   out damage and wear from its own copy.
 -- * The map window is made by the character when it starts, before a joiner owns
 --   it, so theirs was never made and M did nothing.
+-- After a respawn the dead body's inventory window is still in memory, with its
+-- items. True for an item widget in one of those, not in the current window.
+BD.oldSlot = function(me, w)
+    local inv = safe(function() return me.BP_JigMultiplayer.InventoryWidgetRef end, nil)
+    local cur = dnValid(inv) and safe(function() return inv:GetFullName() end, ""):match("BP_Inventory_C_%d+")
+    local its = safe(function() return w.ContainerMother:GetFullName() end, ""):match("BP_Inventory_C_%d+")
+    return cur and its and cur ~= its or false
+end
 BD.slotDur = function(w)
     local d, m = {}, {}
     if not pcall(function() w:GetDurability(d, m) end) then return nil end
@@ -4717,7 +4725,7 @@ BD.condition = function(me, g)
                     hit = k.A == g.A and k.B == g.B and k.C == g.C and k.D == g.D
                 end
             end
-            local d = hit and BD.slotDur(w)
+            local d = hit and not BD.oldSlot(me, w) and BD.slotDur(w)
             if d then
                 any = math.min(any or d, d)
                 -- CMelee, CPistol...: the equipment slots, not a spare in a pocket
@@ -5954,7 +5962,12 @@ PJ.statOwner = function(p, comp)
 end
 PJ.itemCount = function(p)
     local jig = safe(function() return p.BP_JigMultiplayer end, nil)
-    local mc = dnValid(jig) and safe(function() return jig.MainJigContainers end, nil)
+    if not dnValid(jig) then return -1, 0 end
+    return PJ.saveCount(jig)
+end
+-- items in the MainJigContainers of a jig component or a save object
+PJ.saveCount = function(o)
+    local mc = safe(function() return o.MainJigContainers end, nil)
     if not mc then return -1, 0 end
     local n = 0
     for i = 1, #mc do
@@ -5974,12 +5987,20 @@ local PJ_FIELDS = { { "MainJigContainers", "MainJigContainers" }, { "MainContain
 PJ.saveCls = function()
     return safe(function() return StaticFindObject("/Game/Blueprints/Saves/Save_Player.Save_Player_C") end, nil)
 end
-PJ.live = function()
+-- The save system (EMSObject) keeps one Save_Player per slot it has used, and
+-- after New Game there are two: the old slot's and the new game's. The game
+-- loads from the current one, which can't be told apart from here. Loading
+-- through the wrong one emptied the joiner's inventory (bug report on 0.1.15:
+-- "items 4 -> 0"). So use all of them. Our own temporary copies are the same
+-- class but live outside the EMSObject.
+PJ.lives = function()
+    local out = {}
     for _, o in ipairs(safe(function() return FindAllOf("Save_Player_C") end, nil) or {}) do
-        if dnValid(o) and not safe(function() return o:GetFullName() end, ""):find("Default__", 1, true) then return o end
+        if dnValid(o) and safe(function() return o:GetFullName() end, ""):find("EMSObject", 1, true) then out[#out + 1] = o end
     end
-    return nil
+    return out
 end
+PJ.live = function() return PJ.lives()[1] end
 local function pjLen(v) return v and safe(function() return #v end, -1) or -1 end
 local function pjNew()
     local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
@@ -6012,22 +6033,51 @@ PJ.saveSlot = function(p, slot)
 end
 PJ.loadSlot = function(p, slot)
     local jig = safe(function() return p.BP_JigMultiplayer end, nil)
-    local live = PJ.live()
     local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     -- LoadGameFromSlot on a slot that isn't there hands back a null object
     -- that Lua still sees as a value; reading it crashed the host
     if not safe(function() return GS:DoesSaveGameExist(slot, 0) end, false) then return false, "no save file " .. slot end
     local L = safe(function() return GS:LoadGameFromSlot(slot, 0) end, nil)
     if not dnValid(L) then L = nil end
-    if not (dnValid(jig) and live and L) then
-        return false, ("missing: jig=%s live=%s slot=%s"):format(tostring(dnValid(jig)), tostring(live ~= nil), tostring(L ~= nil))
+    if not (dnValid(jig) and L) then
+        return false, ("missing: jig=%s slot=%s"):format(tostring(dnValid(jig)), tostring(L ~= nil))
     end
-    local backup = pjNew()
-    if not (backup and pjCopySave(backup, live)) then return false, "couldn't back up the host's save" end
-    if not pjCopySave(live, L) then pjCopySave(live, backup); return false, "couldn't swap in the joiner's save" end
-    local ok, err = pcall(function() jig:SERVER_RequestDataFromSave(jig) end)
-    local restored = pjCopySave(live, backup)
-    if not restored then log("PJ: WARNING couldn't put the host's save back") end
+    local want = PJ.saveCount(L)
+    -- The load replaces the inventory on the host, but the joiner's screen keeps
+    -- showing what was there before (the rags a new body starts with), and
+    -- nothing can be done with those. So take what the save doesn't have off the
+    -- body first, the game's own way: that also takes it off the joiner's screen.
+    -- (CLIENT_ItemRemoved after the load does nothing.) hostTick has already
+    -- noted anything they picked up, and gives it back after the load.
+    if want > 0 then
+        local keep, gone = {}, 0
+        for _, it in ipairs(PJ.itemsOf(L)) do keep[PJ.gkey(it.g)] = true end
+        for _, it in ipairs(PJ.contents(p)) do
+            if not keep[PJ.gkey(it.g)] and pcall(function() jig:SERVER_RequestRemoveItem(jig, it.g, it.n, true) end) then gone = gone + 1 end
+        end
+        if gone > 0 then log(("PJ: took %d item(s) off before the load replaces them"):format(gone)) end
+    end
+    local ok, err, n = false, nil, 0
+    -- twice at most: on a new game the save object the game loads from may only
+    -- come into being during the first (then empty) load
+    for try = 1, 2 do
+        local lives, backups = PJ.lives(), {}
+        n = #lives
+        for k, live in ipairs(lives) do
+            local b = pjNew()
+            if not (b and pjCopySave(b, live)) then return false, "couldn't back up the host's save" end
+            backups[k] = b
+        end
+        local swapped = true
+        for _, live in ipairs(lives) do swapped = pjCopySave(live, L) and swapped end
+        if swapped then ok, err = pcall(function() jig:SERVER_RequestDataFromSave(jig) end) end
+        for k, live in ipairs(lives) do
+            if not pjCopySave(live, backups[k]) then log("PJ: WARNING couldn't put the host's save back") end
+        end
+        if not swapped then return false, "couldn't swap in the joiner's save" end
+        if want == 0 or (PJ.itemCount(p)) > 0 then break end
+        log(("PJ: the load came back empty (%d save object(s), try %d)"):format(n, try))
+    end
     return ok, tostring(err or "")
 end
 PJ.save = function(p, id)
@@ -6047,6 +6097,9 @@ PJ.hasSave = function(id)
     if not m then return nil end
     local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     if not safe(function() return GS:DoesSaveGameExist(m.slot or ("SDMP_" .. id), 0) end, false) then return nil end
+    -- 0.1.15 and older could save a joiner with nothing at all: no clothes, so
+    -- no pockets either. Start them over with the starting clothes.
+    if tonumber(m.items) == 0 then return nil end
     return m
 end
 PJ.load = function(p, id)
@@ -6089,9 +6142,12 @@ end
 -- inventory first exists (the game's own default items, before any pick-up),
 -- and after the load add back whatever they gained since.
 PJ.base = {}
-PJ.contents = function(p)
+PJ.gkey = function(g) return ("%d,%d,%d,%d"):format(g.A, g.B, g.C, g.D) end
+PJ.contents = function(p) return PJ.itemsOf(safe(function() return p.BP_JigMultiplayer end, nil)) end
+-- the same for a jig component or a save object
+PJ.itemsOf = function(o)
     local out = {}
-    local mc = safe(function() return p.BP_JigMultiplayer.MainJigContainers end, nil)
+    local mc = safe(function() return o.MainJigContainers end, nil)
     for i = 1, (mc and #mc or 0) do
         local items = safe(function() return mc[i]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"] end, nil)
         for k = 1, (items and #items or 0) do
@@ -6099,7 +6155,10 @@ PJ.contents = function(p)
             local info = safe(function() return it["ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7"] end, nil)
             local d = info and safe(function() return info["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"] end, nil)
             local c = info and safe(function() return info["Count_8_DD79AF2A46126A338C8DCCB4616D91CD"] end, 1) or 1
-            if dnValid(d) then out[#out + 1] = { path = bdPath(d), da = d, n = math.max(1, tonumber(c) or 1) } end
+            if dnValid(d) then
+                out[#out + 1] = { path = bdPath(d), da = d, n = math.max(1, tonumber(c) or 1),
+                    g = bdGuid(safe(function() return it["UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68"] end, nil) or {}) }
+            end
         end
     end
     return out
@@ -8466,7 +8525,17 @@ do
     end
     -- every test: can the joiner click in the inventory, open the map, and does
     -- the game get the real condition of what they carry?
-    A.gearCheck = function()
+    gameLoop(1000, function()
+        if not A.auto or A.role ~= "host" or not dnIsHost() then return end
+        for _, p in ipairs(FindAllOf("BP_PlayerCharacter_C") or {}) do
+            if dnValid(p) and not p:IsLocallyControlled() and dnValid(p.Controller) then
+                local t = {}
+                for _, it in ipairs(PJ.contents(p)) do t[#t + 1] = PJ.gkey(it.g) end
+                fwrite("sdmp_joiner_items.txt", table.concat(t, "\n"))
+            end
+        end
+    end)
+    A.gearCheck = function(last)
         local me = myPawn()
         local hud, map, dur = "no HUD", "no map", "nothing with a condition"
         for _, w in ipairs(FindAllOf("BP_Ingame_C") or {}) do
@@ -8475,7 +8544,7 @@ do
         if dnValid(safe(function() return me.MinimapSystemComponent.MapWidget end, nil)) then map = "ok" end
         for _, w in ipairs(FindAllOf("JSI_Slot_C") or {}) do
             local d, m = nil, nil
-            if dnValid(w) then d, m = BD.slotDur(w) end
+            if dnValid(w) and not BD.oldSlot(me, w) then d, m = BD.slotDur(w) end
             if d and m and d > 0 and m > 0 and dur ~= "ok" then
                 local o, r = {}, {}
                 w:GetUniqueID(o)
@@ -8486,8 +8555,31 @@ do
                 dur = math.abs(got - d) < 1 and "ok" or ("game gets %.1f, inventory says %.1f"):format(got, d)
             end
         end
-        local good = hud == "ok" and map == "ok" and (dur == "ok" or dur:find("^nothing"))
-        alog(("GEAR RESULT(client): clicks %s, map %s, weapon condition %s -> %s"):format(hud, map, dur, good and "PASS" or "FAIL"))
+        -- everything on my screen has to be in the host's copy of my inventory
+        -- and the other way round (the host writes its list every second)
+        local host, mine, extra, missing, n = {}, {}, {}, 0, 0
+        local list = fread("sdmp_joiner_items.txt") or ""
+        for k in list:gmatch("[^\r\n]+") do host[k] = true end
+        for _, w in ipairs(FindAllOf("JSI_Slot_C") or {}) do
+            local da = dnValid(w) and safe(function() return w.JigDataAsset end, nil)
+            local cm = dnValid(da) and safe(function() return w.ContainerMother end, nil)
+            local cn = dnValid(cm) and safe(function() return cm:GetFName():ToString() end, "") or ""
+            if (cn:find("^C%u") or cn:find("^JSIContainer_")) and (tonumber(w.ItemCount) or 0) > 0   -- 0 = removed, not cleaned up yet
+               and not BD.oldSlot(me, w) then
+                local o = {}
+                w:GetUniqueID(o)
+                local k = PJ.gkey(bdGuid(o))
+                if not mine[k] then
+                    mine[k] = true; n = n + 1
+                    if not host[k] then extra[#extra + 1] = bdPath(da):match("([%w_]+)$") or "?" end
+                end
+            end
+        end
+        for k in pairs(host) do if not mine[k] then missing = missing + 1 end end
+        local items = #extra == 0 and missing == 0 and ("ok (" .. n .. ")") or ("%d only on my screen (%s), %d only on the host"):format(#extra, table.concat(extra, " "), missing)
+        local good = hud == "ok" and map == "ok" and (dur == "ok" or dur:find("^nothing")) and items:find("^ok")
+        if not good and not last then gameDelay(4000, function() A.gearCheck(true) end); return end   -- may be mid-change
+        alog(("GEAR RESULT(client): clicks %s, map %s, weapon condition %s, items %s -> %s"):format(hud, map, dur, items, good and "PASS" or "FAIL"))
     end
     A.cmdLua = function()
         if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end
@@ -9434,10 +9526,13 @@ do
         elseif A.step == "continue" then
             if myPawn() then A.step = "ingame"; return end
             A.ct = (A.ct or 0) + 1
+            if A.ct == 1 then A.sawMenu = false end
+            if menu() then A.sawMenu = true end
             -- Sometimes (first launch after a while) the listen reload comes up
             -- as a bare PersistentLevel with no main menu streamed in, and it
             -- never recovers. Do the listen reload again.
-            if A.ct == 40 and not menu() and not myPawn() and (A.relisten or 0) < 2
+            if A.ct == 40 and not A.sawMenu and not myPawn()   -- (menu gone after being there = they picked a save)
+               and (A.relisten or 0) < 2
                and #(safe(function() return FindAllOf("Actor") end, nil) or {}) < 200 then   -- bare level, not a slow load
                 A.relisten = (A.relisten or 0) + 1
                 alog("no main menu 40s after the listen reload - reloading again (try " .. A.relisten .. ")")

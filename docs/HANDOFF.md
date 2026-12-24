@@ -1414,3 +1414,42 @@ separate causes, all on the joiner's side:
 - Released 2026-12-24 on Nexus (main file, 0.1.14 archived) and in Discord
   #surroundead-releases with the @SurrounDead ping. Suite 15 of 15 (downed rerun
   after its new check was moved to 10 s after the respawn).
+
+## Joiner's items lost when the host starts a New Game (0.1.16-beta)
+
+Two real players on 0.1.15: the friend still couldn't use their inventory. The
+host log had `PJ: load into ...: items 4 -> 0 right after (save says 4)`.
+Reproduced on one PC, same line: host presses New, first-time joiner.
+
+- **Cause:** Easy Multi Save keeps one `Save_Player_C` per slot it has used. After
+  New Game there are two under the EMSObject, and `PJ.live()` took the first. The
+  game loaded from the other, empty one, so the host's copy of the joiner had
+  nothing. The joiner's screen kept showing items the host didn't have; every
+  action on those fails. With Continue there is one object, so the tests never
+  saw it.
+- **Fix:** `PJ.lives()` returns all of them (EMSObject ones only, not our own
+  temporary copies). `PJ.loadSlot` puts the joiner's save in every one, loads,
+  then puts each one back. If the load still comes back empty it tries once more.
+- **Leftover rags:** a new body starts with rags. The load replaced them on the
+  host but the joiner still saw them, and couldn't use them. Items the save
+  doesn't have are now removed with `SERVER_RequestRemoveItem` before the load,
+  which also updates the joiner. (`CLIENT_ItemRemoved` from the host does nothing.)
+- **Saves with 0 items** (made by this bug) count as no save, so those joiners
+  get the starting clothes again.
+- **Host thrown back to the main menu:** the "no main menu 40 s after the listen
+  reload" retry also fired when the host had picked a save and the game was still
+  loading at the 40 s mark. It now only fires if the menu never appeared.
+- `GEAR RESULT(client)` in every test now also compares the items on the joiner's
+  screen with the host's copy (`sdmp_joiner_items.txt`, by item id).
+- An item widget with `ItemCount` 0 is one the game has removed; ignore it.
+- Suite: 14 of 15, `downed` failed only on the new item check (old window, last bullet); after that fix `downed` and `persist` pass.
+- First-time joiner: the rags are in the load (4 items) but gone from both sides
+  within 14 s, leaving the 3 clothes. Both games agree. Cause not looked at.
+- Testing New Game by hand: it blanks `CurrentSaveGameName` in
+  `%LOCALAPPDATA%\SurrounDead\Saved\Config\Windows\EmsUser.ini`, which removes
+  Continue and breaks every test. Set it back to `new`, and back up SaveGames and
+  `sdmp_save_*.txt` first.
+- After a respawn the dead body's `BP_Inventory_C` stays in memory with its item
+  widgets (hidden). The current one is `BP_JigMultiplayer.InventoryWidgetRef`.
+  `BD.oldSlot` skips the old ones, so a worn-out weapon from before a death
+  can't be taken for the new one, and the item check doesn't trip on them.
