@@ -81,8 +81,9 @@ WHAT WORKS
 
 KNOWN ISSUES
 ------------
-  - Everything above has been tested on one PC running two copies of the
-    game, not yet by two people on two PCs. Please report what breaks.
+  - Most of this has only been tested on one PC running two copies of the
+    game. The first players on two PCs are finding bugs we can't see that
+    way, so please report what breaks, with both players' UE4SS.log.
   - The joiner's character lives in the host's game, so it only comes back
     when joining that same host. No Steam invites yet.
   - If the host leaves, the joiner is sent back to the main menu.
