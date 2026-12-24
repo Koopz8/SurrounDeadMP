@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.14-beta"
+local SDMP_VERSION = "0.1.15-beta"
 
 local UEHelpers = require("UEHelpers")
 
@@ -961,8 +961,17 @@ local function buildUI()
         end
     end
 
-    -- visibility is a separate flag from existence
+    -- visibility is a separate flag from existence. SetUIVisibility(true) makes
+    -- the HUD "Visible", and it covers the whole screen, so it took every click
+    -- meant for the inventory under it (bug report on 0.1.14: joiner can't use
+    -- the inventory). The host's HUD is SelfHitTestInvisible (4): shown, but
+    -- clicks go through.
     pcall(function() pawn:SetUIVisibility(true) end)
+    for _, w in ipairs(safe(function() return FindAllOf("BP_Ingame_C") end, nil) or {}) do
+        if safe(function() return w:IsValid() and w:IsInViewport() end, false) then
+            log("UI: HUD lets clicks through -> " .. tostring(pcall(function() w:SetVisibility(4) end)))
+        end
+    end
 
     -- nudge each bar so they draw with real values rather than empty; each
     -- update takes the new value
@@ -3969,6 +3978,7 @@ local function joinerRespawnSweep()
     end
     if RS.pawn and addr and addr ~= RS.pawn and not dead then
         log("RS: respawned into a new body - fixing input and HUD")
+        RS.n = (RS.n or 0) + 1
         pcall(function() pc.bShowMouseCursor = false end)
         pcall(fixInput2)
         pcall(buildUI)
@@ -4669,6 +4679,88 @@ end
 -- some item actors are reused as the equipped item later.
 BD.PICK = 0x5344504B
 BD.picks = 0
+-- Joiner: weapons and the map (bug report on 0.1.14).
+-- * Before every swing or shot the game asks the inventory for the weapon's
+--   condition (GetDurability). That reads MainJigContainers, which only the host
+--   has, so a joiner always got 0 and "Item durability too low". The joiner's own
+--   inventory screen has the real number: answer with that. The host still works
+--   out damage and wear from its own copy.
+-- * The map window is made by the character when it starts, before a joiner owns
+--   it, so theirs was never made and M did nothing.
+BD.slotDur = function(w)
+    local d, m = {}, {}
+    if not pcall(function() w:GetDurability(d, m) end) then return nil end
+    return tonumber(d.Durability), tonumber(m.MaxDurability or d.MaxDurability)
+end
+-- The condition of the item with this id, or with an empty id (what a joiner's
+-- melee weapon asks with) of the weapon in hand. The hotbar has its own copy of
+-- an item that isn't kept up to date, so the lowest number is the real one.
+BD.condition = function(me, g)
+    local da
+    if g.A == 0 and g.B == 0 and g.C == 0 and g.D == 0 then
+        local o = {}
+        pcall(function() me:GetCurrentActiveWeapon(o) end)
+        local w = o.EquippedWeapon
+        da = dnValid(w) and safe(function() return w.BP_JigPickupComponent.ItemDataAsset:GetAddress() end, nil)
+        if not da then return nil end
+    end
+    local worn, any
+    for _, w in ipairs(safe(function() return FindAllOf("JSI_Slot_C") end, nil) or {}) do
+        if dnValid(w) then
+            local hit = false
+            if da then
+                hit = safe(function() return w.JigDataAsset:GetAddress() end, 0) == da
+            else
+                local o = {}
+                if pcall(function() w:GetUniqueID(o) end) then
+                    local k = bdGuid(o)
+                    hit = k.A == g.A and k.B == g.B and k.C == g.C and k.D == g.D
+                end
+            end
+            local d = hit and BD.slotDur(w)
+            if d then
+                any = math.min(any or d, d)
+                -- CMelee, CPistol...: the equipment slots, not a spare in a pocket
+                local c = safe(function() return w.ContainerMother:GetFName():ToString() end, "")
+                if c:find("^C%u") then worn = math.min(worn or d, d) end
+            end
+        end
+    end
+    return worn or any
+end
+BD.gearTick = function()
+    if dnIsHost() then return end
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    if not BD.durHooked and dnValid(StaticFindObject(BD_JIG .. "GetDurability")) then
+        BD.durHooked = true
+        local ok, err = pcall(RegisterHook, BD_JIG .. "GetDurability", function(ctx, uid, dur)
+            if dnIsHost() then return end
+            local okH, errH = pcall(function()
+                if (tonumber(dur:get()) or 0) > 0 then return end
+                local jig = ctx:get()
+                local o = jig:GetOwner()
+                if not dnValid(o) or className(o) ~= "BP_PlayerCharacter_C" then return end
+                local d = BD.condition(o, bdGuid(uid:get()))
+                BD.durLast = d
+                BD.durN = (BD.durN or 0) + 1
+                if BD.durN <= 3 then log("WPN: weapon condition from the joiner's inventory: " .. tostring(d)) end
+                if d then dur:set(d) end
+            end)
+            if not okH and not BD.durErr then BD.durErr = true; log("WPN: condition error " .. tostring(errH):sub(1, 160)) end
+        end)
+        log("WPN: weapon condition hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(err):sub(1, 120)))
+    end
+    local mm = safe(function() return me.MinimapSystemComponent end, nil)
+    local key = dnValid(mm) and mm:GetAddress()
+    if key and BD.mapFor ~= key and not dnValid(safe(function() return mm.MapWidget end, nil)) then
+        BD.mapFor = key
+        local ok = pcall(function() mm:Event_ConstructMap() end)
+        log("WPN: made the joiner's map -> " .. tostring(ok and dnValid(safe(function() return mm.MapWidget end, nil))))
+    end
+end
+gameLoop(1000, function() pcall(BD.gearTick) end)
 BD.sendPicked = function(jig, actor)
     if dnIsHost() or not dnValid(actor) then return end
     local me = safe(function() return jig:GetOwner() end, nil)
@@ -8372,6 +8464,31 @@ do
                 tostring(cur), (n0 > 0 and n1 == 0 and cur == false) and "PASS" or "FAIL"))
         end)
     end
+    -- every test: can the joiner click in the inventory, open the map, and does
+    -- the game get the real condition of what they carry?
+    A.gearCheck = function()
+        local me = myPawn()
+        local hud, map, dur = "no HUD", "no map", "nothing with a condition"
+        for _, w in ipairs(FindAllOf("BP_Ingame_C") or {}) do
+            if dnValid(w) and w:IsInViewport() then local v = w:GetVisibility(); hud = (v == 3 or v == 4) and "ok" or "blocked (" .. tostring(v) .. ")" end
+        end
+        if dnValid(safe(function() return me.MinimapSystemComponent.MapWidget end, nil)) then map = "ok" end
+        for _, w in ipairs(FindAllOf("JSI_Slot_C") or {}) do
+            local d, m = nil, nil
+            if dnValid(w) then d, m = BD.slotDur(w) end
+            if d and m and d > 0 and m > 0 and dur ~= "ok" then
+                local o, r = {}, {}
+                w:GetUniqueID(o)
+                BD.durLast = nil
+                me.BP_JigMultiplayer:GetDurability({ A = o.A, B = o.B, C = o.C, D = o.D }, r)
+                -- the number our hook answered with (a call from Lua doesn't see it)
+                local got = tonumber(BD.durLast) or -1
+                dur = math.abs(got - d) < 1 and "ok" or ("game gets %.1f, inventory says %.1f"):format(got, d)
+            end
+        end
+        local good = hud == "ok" and map == "ok" and (dur == "ok" or dur:find("^nothing"))
+        alog(("GEAR RESULT(client): clicks %s, map %s, weapon condition %s -> %s"):format(hud, map, dur, good and "PASS" or "FAIL"))
+    end
     A.cmdLua = function()
         if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end
         local src = fread("sdmp_lua.txt")
@@ -9847,6 +9964,9 @@ do
                 A.cRev = want
             end
             if A.t == 20 or A.t == 40 then pcall(CS.dumpSlots, "client t=" .. A.t) end
+            -- and again 10s after a respawn, in the new body
+            if RS.n and RS.n ~= A.rsSeen then A.rsSeen = RS.n; A.rsCheck = A.t + 10 end
+            if A.t == 22 or A.t == A.rsCheck then local ok, e = pcall(A.gearCheck); if not ok then alog("GEAR RESULT(client): FAIL " .. tostring(e)) end end
             if A.test == "door" then pcall(A.doorClient) end
             if A.test == "well" then pcall(A.wellClient) end
             if A.test == "cloth" then pcall(A.clClient) end

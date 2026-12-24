@@ -1385,3 +1385,29 @@ Mason asked for joining to be easier. Everything is in `A.LN` in main.lua.
   loading, no host, wrong IP, other version, dll missing, join by IP.
 - Released 2026-12-24 on Nexus (main file, 0.1.13 archived) and in Discord
   #surroundead-releases.
+
+## Joiner can't click, attack or open the map (0.1.15-beta)
+
+First two real players (0.1.14, F8 found the host on their network). The joiner's
+inventory opened but took no clicks, weapons didn't work, M did nothing. Three
+separate causes, all on the joiner's side:
+
+- **Clicks:** `buildUI` calls the game's `SetUIVisibility(true)`, which makes
+  `BP_Ingame_C` Visible (0). It covers the screen, so it took every click. Now
+  set to SelfHitTestInvisible (4) after it, like the host's.
+- **Melee, "Item durability too low":** `GetDurability` reads
+  `MainJigContainers`, which is empty on a joiner, and a joiner's melee weapon
+  asks with an all-zero id. `BD.gearTick` hooks it and answers from the joiner's
+  own inventory widgets (`BD.condition`: by id, or by the weapon in hand). A
+  weapon that is really at 0 still doesn't work. Guns fired without this.
+- **Map:** `MinimapSystemComponent.MapWidget` was nil on the joiner. `BD.gearTick`
+  calls `Event_ConstructMap` once per body.
+- Every test now logs `GEAR RESULT(client)` for all three, `downed` a second time
+  after the respawn.
+- Log lines starting with "GEAR" are hidden outside test runs; use `WPN:`.
+- The `combat` test crashed the host and then the joiner when the joiner drew the
+  knife. It traces every weapon function; 16 weapon swaps in a normal session
+  didn't crash, so the tracing is the likely cause, not proven. Don't use that
+  test until it's fixed. It isn't in the suite.
+- Seen, not fixed: the health bar over a zombie stays full on the joiner's screen
+  while the zombie does lose health on the host.
