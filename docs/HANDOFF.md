@@ -1383,3 +1383,5 @@ Mason asked for joining to be easier. Everything is in `A.LN` in main.lua.
   checked:** two real PCs, Windows Firewall on the host, any virtual LAN.
 - Full suite on 0.1.14-beta: 15 of 15, plus F8 runs: host up first, host still
   loading, no host, wrong IP, other version, dll missing, join by IP.
+- Released 2026-12-24 on Nexus (main file, 0.1.13 archived) and in Discord
+  #surroundead-releases.
