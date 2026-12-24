@@ -1472,3 +1472,5 @@ Reproduced on one PC, same line: host presses New, first-time joiner.
 - Suite with these: 14 of 15; `persist` failed only because the item check read
   `sdmp_joiner_items.txt` while the host was writing it. The list now ends with
   `end` and the check waits for it. `persist` and `downed` pass after that.
+- Released 2026-12-24 on Nexus (main file, 0.1.15 archived) and in Discord
+  #surroundead-releases with the @SurrounDead ping.
