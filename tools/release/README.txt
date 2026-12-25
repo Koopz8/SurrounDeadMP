@@ -76,7 +76,8 @@ WHAT WORKS
   - Friendly fire is off (friendly_fire=true in config.txt to turn it on)
   - The host's game keeps the joiner's character (inventory, clothes,
     health) for next time. A first-time joiner starts in a shirt, jeans and
-    boots. If the joiner dies, they start fresh, same as single player.
+    boots, with a knife. If the joiner dies, they start fresh, same as
+    single player.
 
 
 KNOWN ISSUES
@@ -87,6 +88,8 @@ KNOWN ISSUES
   - The joiner's character lives in the host's game, so it only comes back
     when joining that same host. No Steam invites yet.
   - If the host leaves, the joiner is sent back to the main menu.
+  - The host can get stuck in a vehicle. Stand still and press F twice to
+    get out, then please send us the host's log.
 
 
 SETTINGS (config.txt)

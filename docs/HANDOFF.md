@@ -1647,3 +1647,4 @@ joiner disappears while the host is dead. Tested with 40 ms each way + 5 ms jitt
   joiner didn't see a knife the host dropped right after a teleport; not seen
   again (3 more runs, and 7 of 7 with a pistol). The pick test logs what it sees.
 - One command file for both games: wait 1 s between two scripted commands.
+- Released 2026-12-25 as 0.1.20-beta on Nexus (0.1.19 archived) and in #surroundead-releases with the ping, on Mason's go.
