@@ -1544,3 +1544,4 @@ All found and checked with two games on the 9900K, joiner through the relay.
 - `sdmp.ps1 suite <tests> -Save <folder>` starts every test from a kept joiner
   save (`research/stage/fixtures/armed` and `plain`, 9900K only);
   `-Lua <file>` runs another main.lua, to compare versions.
+- Released 2026-12-24 on Nexus (0.1.17 archived) and in #surroundead-releases with the ping, on Mason's go.
