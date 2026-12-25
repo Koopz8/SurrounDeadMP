@@ -2746,8 +2746,10 @@ local function zombieSwingMirror()
                     pcall(function() z.DamageMultiplier = 0 end)
                     pcall(function() z["CanCauseRadDamage?"] = false end)
                 end
-                pcall(zaCrawlerFeet, z, key)
                 local dead = zaHas(z, "IsDead?") and safe(function() return z["IsDead?"] end, false) == true
+                -- (a dead crawler's capsule is full height again: "standing it up"
+                -- put its body in the ground, and that shot it metres into the air)
+                if not dead then pcall(zaCrawlerFeet, z, key) end
                 if dead then pcall(ZA.fall, z, key); pcall(ZA.bodyWatch, z, key) elseif ZA.down then ZA.down[key] = nil; if ZA.bodyAt then ZA.bodyAt[key] = nil end end
                 local zl = safe(function() return z:K2_GetActorLocation() end, nil)
                 st.nz = st.nz + 1
@@ -2765,7 +2767,7 @@ local function zombieSwingMirror()
                 local sv = safe(function() return z.AnimRootMotionTranslationScale end, nil)
                 if type(sv) == "number" then
                     local swing, base, zw, zh, hp = ZA.unpack(sv)
-                    pcall(zaSyncCrawl, z, key, base)
+                    if not dead then pcall(zaSyncCrawl, z, key, base) end
                     pcall(ZA.syncSize, z, zw, zh)
                     if zaHas(z, "DamageComponent") then pcall(ZA.syncHealth, z, hp or (base ~= 0 and 1 or nil)) end
                     local prev = ZA.last[key]
@@ -4800,7 +4802,16 @@ BD.send = function(comp)
     local ra = rep and safe(function() return comp.ReplacingActor end, nil) or nil
     local rl = dnValid(ra) and safe(function() return ra:K2_GetActorLocation() end, nil) or { X = 0, Y = 0 }
     local ok, err = bdForward(me, jig, { A = rep and BD.MOVE or BD.NEW, B = bdHash(bdPath(da)), C = bdI32(rl.X), D = bdI32(rl.Y) })
-    if not rep then bdForward(me, jig, bdGuid(safe(function() return comp.BuildUID end, nil) or {})) end
+    if not rep then
+        -- Place in the inventory's right-click menu leaves BuildUID empty, so the
+        -- host had no item to take and the joiner kept it. Look the item up here.
+        local id = bdGuid(safe(function() return comp.BuildUID end, nil) or {})
+        if id.A == 0 and id.B == 0 and id.C == 0 and id.D == 0 then
+            local _, list = BD.OWN.find(da:GetAddress())
+            if list[1] then id = list[1].id else log("BD: no item found in my inventory for this build") end
+        end
+        bdForward(me, jig, id)
+    end
     BD.sent = BD.sent + 1
     log(("BD: told the host I'm building %s (move=%s) -> %s %s"):format(bdPath(da), tostring(rep), tostring(ok), tostring(err or ""):sub(1, 120)))
 end
@@ -4894,15 +4905,90 @@ BD.afterSpawn = function(comp)
     BD.built = BD.built + 1
     if not pend then log("BD: joiner built without telling me what - nothing spawned"); return end
     BD.pending[who:GetAddress()] = nil
-    if pend.rep then log("BD: joiner moved a build"); return end
+    if pend.rep then
+        pcall(function() comp.DARef = nil end)
+        log("BD: joiner moved a build")
+        return
+    end
     local u = pend.uid
     local jig = safe(function() return who.BP_JigMultiplayer end, nil)
+    local da = safe(function() return comp.DARef end, nil)
     if u and (u.A ~= 0 or u.B ~= 0 or u.C ~= 0 or u.D ~= 0) and dnValid(jig) then
         local ok, err = pcall(function() jig:SERVER_RequestConsumeItem(jig, u, 1, "") end)
-        log(("BD: joiner built; took the item -> %s %s"):format(tostring(ok), tostring(err or ""):sub(1, 100)))
+        -- The joiner stays in placing mode, and every click after the first used
+        -- to be free. Line up the next item of the kind, or stop with none left.
+        local nxt
+        for _, it in ipairs(dnValid(da) and BD.PJ.contents(who) or {}) do
+            if it.da:GetAddress() == da:GetAddress() then nxt = it.g; break end
+        end
+        if nxt then BD.pending[who:GetAddress()] = { rep = false, uid = nxt } else pcall(function() comp.DARef = nil end) end
+        log(("BD: joiner built; took the item -> %s %s(%s)"):format(tostring(ok), tostring(err or ""):sub(1, 100), nxt and "more left" or "that was the last"))
     else
         log("BD: joiner built (no item id to take)")
     end
+end
+-- joiner: used up the last one -> leave placing mode, like the game does
+BD.placeTick = function()
+    local comp = safe(function() return dnLocalPC().Pawn.BuildingComponent end, nil)
+    if not dnValid(comp) or not comp["BuildModeOn?"] or comp["ReplacingObject?"] then BD.placing = nil; return end
+    local da = safe(function() return comp.DARef end, nil)
+    if not dnValid(da) then return end
+    if BD.OWN.find(da:GetAddress()) > 0 then BD.placing = da:GetAddress(); return end
+    if BD.placing ~= da:GetAddress() then return end
+    BD.placing = nil
+    log("BD: placed my last one, leaving placing mode -> " .. tostring(pcall(function() comp:Event_StopBuildMode() end)))
+end
+-- Picking up something that was placed: the host's game does it, and always puts
+-- the item in the host's own inventory. When a joiner pressed F, hand it over.
+BD.PU = {}
+BD.PU.hook = function()
+    if BD.PU.ok or not dnIsHost() then return end
+    local cls = "/Game/Blueprints/BuildingSystem/Actors/Buildable_MASTER.Buildable_MASTER_C:"
+    if not dnValid(StaticFindObject(cls .. "OnServerExecuteInteract")) or not dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then return end
+    BD.PU.ok = true
+    local ok1 = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count)
+        local j = safe(function() return comp:get() end, nil)
+        local o = dnValid(j) and safe(function() return j:GetOwner() end, nil)
+        if not dnValid(o) or not safe(function() return o:IsLocallyControlled() end, false) then return end
+        BD.PU.last = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o }
+    end)
+    local ok2 = pcall(RegisterHook, cls .. "Pickup", function() BD.PU.picked = os.clock() end)
+    -- hooks run when a function ends, so by now both of the above are done
+    local ok3 = pcall(RegisterHook, cls .. "OnServerExecuteInteract", function(_, _, by)
+        local l, t = BD.PU.last, BD.PU.picked
+        BD.PU.last, BD.PU.picked = nil, nil
+        local who = safe(function() return by:get() end, nil)
+        if not l or not t or os.clock() - l.t > 0.2 or os.clock() - t > 0.2 then return end
+        if not dnValid(who) or className(who) ~= "BP_PlayerCharacter_C" or who:IsLocallyControlled() or not dnValid(l.da) then return end
+        gameDelay(50, function()
+            local good, e = pcall(BD.PU.give, who, l)
+            if not good then log("BD: pickup " .. tostring(e):sub(1, 200)) end
+        end)
+    end)
+    log(("BD: placed-item pickup hooks -> %s %s %s"):format(tostring(ok1), tostring(ok2), tostring(ok3)))
+end
+BD.PU.give = function(who, l)
+    if not (dnValid(who) and dnValid(l.p) and dnValid(l.da)) then return end
+    local mine
+    for _, it in ipairs(BD.PJ.contents(l.p)) do
+        if it.da:GetAddress() == l.da:GetAddress() and it.n >= l.n then mine = it end
+    end
+    local name = bdPath(l.da):match("([%w_]+)$") or "?"
+    if not mine then log("BD: a joiner picked up a placed " .. name .. ", but it isn't in my inventory"); return end
+    local function has()
+        local n = 0
+        for _, it in ipairs(BD.PJ.contents(who)) do if it.da:GetAddress() == l.da:GetAddress() then n = n + it.n end end
+        return n
+    end
+    local before = has()
+    BD.PJ.giveBack(who, { { da = l.da, n = l.n } })
+    if has() <= before then
+        log("BD: a joiner picked up a placed " .. name .. " but has no room, so the host keeps it")
+        return
+    end
+    local jig = l.p.BP_JigMultiplayer
+    local ok = pcall(function() jig:SERVER_RequestConsumeItem(jig, mine.g, l.n, "") end)
+    log(("BD: a joiner picked up a placed %s, moved it from the host to them -> %s"):format(name, tostring(ok)))
 end
 -- Ground pickups. A joiner's F press on an item reaches the host and the item
 -- goes into its inventory, but the item stayed on the ground for everyone:
@@ -5013,8 +5099,93 @@ BD.addRx = function(who, u)
     local got = BD.PJ.giveBack(who, { { da = da, n = n } })
     log(("PJ: joiner made %s x%d -> %s"):format(bdPath(da):match("([%w_]+)$") or "?", n, got > 0 and "added" or "FAILED"))
 end
+-- Lockpicks, and other items the game counts or uses up by kind. It looks in
+-- MainJigContainers, which only the host has: a joiner's lockpick screen said 0
+-- and the pick wouldn't move, and an item used up this way never left them.
+-- Answer from the joiner's own inventory, and have the host take the item.
+BD.OWN = { ui = "/Game/UI/Lockpick/LockpickUI.LockpickUI_C:",
+           pick = "/Game/Inventory/Items/DataAssets/Other/DA_Lockpick.DA_Lockpick" }
+BD.OWN.find = function(want)
+    local me = safe(function() return dnLocalPC().Pawn end, nil)
+    local n, seen, list = 0, {}, {}
+    if not dnValid(me) then return 0, list end
+    for _, w in ipairs(safe(function() return FindAllOf("JSI_Slot_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w.JigDataAsset:GetAddress() end, 0) == want
+           and dnValid(safe(function() return w.ContainerMother end, nil)) and not BD.oldSlot(me, w)
+           -- MainContainer: a crate or shop that's open, not the player
+           and safe(function() return w.ContainerMother:GetFName():ToString() end, "") ~= "MainContainer" then
+            local o = {}
+            if pcall(function() w:GetUniqueID(o) end) then
+                local g = bdGuid(o)
+                local k = g.A .. "," .. g.B .. "," .. g.C .. "," .. g.D
+                if not seen[k] then
+                    seen[k] = true
+                    local c = math.max(1, tonumber(w.ItemCount) or 1)
+                    n = n + c
+                    list[#list + 1] = { id = g, n = c }
+                end
+            end
+        end
+    end
+    return n, list
+end
+BD.OWN.picks = function()
+    local t = os.clock()
+    if not BD.OWN.at or t - BD.OWN.at > 0.4 then
+        BD.OWN.at = t
+        BD.OWN.n = BD.OWN.find(safe(function() return StaticFindObject(BD.OWN.pick):GetAddress() end, 0))
+    end
+    return BD.OWN.n or 0
+end
+BD.OWN.hook = function()
+    if not BD.OWN.uiOk and dnValid(StaticFindObject(BD.OWN.ui .. "GetLockpickAmount")) then
+        BD.OWN.uiOk = true
+        local ok, err = pcall(RegisterHook, BD.OWN.ui .. "GetLockpickAmount", function(ctx, num)
+            if dnIsHost() then return end
+            local good, e = pcall(function()
+                local w, n = ctx:get(), BD.OWN.picks()
+                if type(num:get()) == "number" then num:set(n) end
+                local key = w:GetAddress() .. ":" .. n
+                if BD.OWN.shown == key then return end
+                BD.OWN.shown = key
+                -- keep the game's own words (its language), change the number
+                local was = w.LockpickTxt:GetText():ToString()
+                w.LockpickTxt:SetText(FText((was:gsub("%d+", tostring(n), 1))))
+                log("OWN: lockpick screen: " .. n .. " lockpicks")
+            end)
+            if not good and not BD.OWN.err then BD.OWN.err = true; log("OWN: lockpicks " .. tostring(e):sub(1, 200)) end
+        end)
+        log("OWN: lockpick hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(err):sub(1, 120)))
+    end
+    if BD.OWN.useOk or not dnValid(StaticFindObject(BD_JIG .. "ServerFindThenConsumeByItemID")) then return end
+    BD.OWN.useOk = true
+    local ok, err = pcall(RegisterHook, BD_JIG .. "ServerFindThenConsumeByItemID", function(ctx, item, count, res)
+        if dnIsHost() then return end
+        local good, e = pcall(function()
+            local jig, da, left = ctx:get(), item:get(), math.max(1, tonumber(count:get()) or 1)
+            local mine = safe(function() return dnLocalPC().Pawn.BP_JigMultiplayer end, nil)
+            if res:get() or not (dnValid(mine) and dnValid(da)) or mine:GetAddress() ~= jig:GetAddress() then return end
+            local n, list = BD.OWN.find(da:GetAddress())
+            local want = left
+            if n < want then return end
+            for _, it in ipairs(list) do
+                if left <= 0 then break end
+                local c = math.min(left, it.n)
+                mine:SERVER_RequestConsumeItem(mine, it.id, c, "")
+                left = left - c
+            end
+            res:set(true)
+            BD.OWN.at = nil
+            log(("OWN: used %s x%d, asked the host to take it"):format(bdPath(da):match("([%w_]+)$") or "?", want))
+        end)
+        if not good then log("OWN: use " .. tostring(e):sub(1, 200)) end
+    end)
+    log("OWN: item use hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(err):sub(1, 120)))
+end
 BD.gearTick = function()
     if dnIsHost() then return end
+    BD.OWN.hook()
+    pcall(BD.placeTick)
     if not BD.addHooked and dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then
         BD.addHooked = true
         local ok, err = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count)
@@ -5606,10 +5777,29 @@ BD.MED.used = function(p, info)
         end
     end)
 end
+-- The infection bar slides in when Infection? changes, and a joiner's own game
+-- never hears of that: they got the symbol and the amount (once a second) but no
+-- bar. Slide it in with the first amount, and out when the amounts stop (cured).
+BD.MED.bar = function()
+    if not BD.MED.infAt or dnIsHost() then return end
+    local ui = safe(function() return dnLocalPC().Pawn.InGameUI end, nil)
+    if not dnValid(ui) then return end
+    local on, a = os.clock() - BD.MED.infAt < 5, ui:GetAddress()
+    if on == (BD.MED.barOn == a) then return end
+    local ok, e = pcall(function()
+        if on then ui:PlayAnimationForward(ui.InfectionAnim, 1.0, false) else ui:PlayAnimationReverse(ui.InfectionAnim, 1.0, false) end
+    end)
+    BD.MED.barOn = on and a or nil
+    if not on then BD.MED.infAt = nil end
+    log(("MED: infection bar %s -> %s %s"):format(on and "shown" or "hidden", tostring(ok), tostring(e or ""):sub(1, 100)))
+end
 BD.MED.hook = function()
     if not dnValid(StaticFindObject("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C")) then return false end
     local ok = pcall(RegisterHook, "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:ConsumeItem", function(ctx, info)
         pcall(function() BD.MED.used(ctx:get(), info:get()) end)
+    end)
+    pcall(RegisterHook, "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:Client_UpdateInfectionUI", function(ctx, v)
+        if not dnIsHost() and (tonumber(safe(function() return v:get() end, 0)) or 0) > 0 then BD.MED.infAt = os.clock() end
     end)
     log("MED: item hook -> " .. tostring(ok))
     return true
@@ -5623,9 +5813,27 @@ gameLoop(400, function()
         BD.TH.tries = (BD.TH.tries or 0) + 1
         BD.TH.on = safe(BD.TH.hook, false)
     end
+    pcall(BD.MED.bar)
     local ok, e = pcall(BD.WS.tick)
     if not ok and not BD.WS.terr then BD.WS.terr = true; log("WPN: " .. tostring(e):sub(1, 200)) end
 end)
+-- A melee hit shakes the camera of "player 0". Every machine also runs the hit on
+-- its copy of the other players' weapons, and there player 0 is you: each hit of
+-- the host's shook the joiner's screen. Yours only while you swing yourself.
+BD.SHAKE = { n = 0 }
+BD.SHAKE.hook = function()
+    return pcall(RegisterHook, "/Script/Engine.PlayerController:ClientStartCameraShake", function(ctx, cls, scale)
+        local c = safe(function() return cls:get():GetFName():ToString() end, "")
+        if not c:find("Melee") then return end
+        local me = safe(function() return ctx:get().Pawn end, nil)
+        local anim = dnValid(me) and safe(function() return me.Mesh:GetAnimInstance() end, nil)
+        if not dnValid(anim) or safe(function() return anim:IsAnyMontagePlaying() end, true) then return end
+        local ok = pcall(function() scale:set(0.0) end)
+        BD.SHAKE.n = BD.SHAKE.n + 1
+        if BD.SHAKE.n <= 3 then log(("ZA: another player's hit (%s) would have shaken my screen, stopped -> %s"):format(c, tostring(ok))) end
+    end)
+end
+log("ZA: camera shake hook -> " .. tostring((BD.SHAKE.hook())))
 BD.sendPicked = function(jig, actor)
     if dnIsHost() or not dnValid(actor) then return end
     local me = safe(function() return jig:GetOwner() end, nil)
@@ -7106,6 +7314,7 @@ BD.vehHook = function()
     log(("VH: vehicle hooks in=%s out=%s keys=%d"):format(tostring(okIn), tostring(okOut), nk))
 end
 BD.hook = function()
+    BD.PU.hook()
     if BD.hooked or BD.tries >= 30 then return end
     local cls = safe(function() return StaticFindObject("/Game/Blueprints/Components/BuildingComponent.BuildingComponent_C") end, nil)
     if not dnValid(cls) then return end
@@ -8749,7 +8958,9 @@ do
             pcall(QPm.save)
             fwrite("sdmp_phase.txt", "quest1")
             z.ph, z.tp = "end", z.t
-        elseif z.ph == "end" and z.t == z.tp + 6 then
+        elseif z.ph == "end" and not z.fin and ((fread("sdmp_phase.txt") or ""):find("seen") or z.t >= z.tp + 30) then
+            -- (a slow joiner has to see the quest before it's finished)
+            z.fin, z.tp = true, z.t - 6
             -- finish the party quest: both players should get the XP reward
             pcall(QPm.rewardsForAll)
             local n = 0
@@ -8763,7 +8974,7 @@ do
             end
             alog(("QT: finished the party quest (%d tasks)"):format(n))
             fwrite("sdmp_phase.txt", "quest1 quest2")
-        elseif z.ph == "end" and z.t == z.tp + 30 then
+        elseif z.ph == "end" and z.fin and z.t == z.tp + 30 then
             alog("QT done")
             fwrite("sdmp_done.txt", "1")
         end
@@ -8783,6 +8994,7 @@ do
             alog(("QT RESULT(client) I see the co-op party's quests: party=%s quests=%d questHUD=%s -> %s"):format(tostring(dnValid(p)), n, tostring(hud), (n > 0 and hud) and "PASS" or "FAIL"))
             local lc = safe(function() return dnLocalPC().LevellingComponent end, nil)
             A.qXP0 = dnValid(lc) and (lc.CurrentLevel * 1e7 + lc.CurrentXP) or 0
+            fwrite("sdmp_phase.txt", "quest1 seen")
         end)
     end
     A.qClient2 = function()
@@ -8994,8 +9206,8 @@ do
                 alog(("LOOT: joiner is %.0f from the container (server view)"):format(math.sqrt((l.X-cl.X)^2 + (l.Y-cl.Y)^2 + (l.Z-cl.Z)^2)))
             end
             fwrite("sdmp_phase.txt", l and ("loot2:%.0f,%.0f,%.0f"):format(l.X, l.Y, l.Z) or "loot2")
-        elseif z.t >= 31 and not z.lootSaid and ((A.lootFromJoiner or 0) > 0 or z.t >= 38) then
-            -- (wait up to 15 s: the joiner can act a few seconds after the phase is written)
+        elseif z.t >= 31 and not z.lootSaid and ((A.lootFromJoiner or 0) > 0 or z.t >= 53) then
+            -- (wait up to 30 s: the joiner can act a few seconds after the phase is written)
             z.lootSaid = true
             -- A script can't fake the 4 s search hold, so loot never generates here
             -- (not for the host either). What it can check is the network half: the
@@ -9004,7 +9216,8 @@ do
             -- in its server-side inventory.
             local hits = A.lootFromJoiner or 0
             alog(("LOOT RESULT joiner search request reached the host: %d time(s) -> %s"):format(hits, hits > 0 and "PASS" or "FAIL"))
-        elseif z.t == 40 then
+        elseif z.t >= 40 and z.lootSaid and not z.lootEnd then
+            z.lootEnd = true
             local J = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
             alog("LOOT sig SERVER_RequestMoveItemToAnotherComp: " .. PR.sig(J .. "SERVER_RequestMoveItemToAnotherComp"))
             alog("LOOT done")
