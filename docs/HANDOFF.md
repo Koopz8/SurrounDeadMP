@@ -1545,3 +1545,43 @@ All found and checked with two games on the 9900K, joiner through the relay.
   save (`research/stage/fixtures/armed` and `plain`, 9900K only);
   `-Lua <file>` runs another main.lua, to compare versions.
 - Released 2026-12-24 on Nexus (0.1.17 archived) and in #surroundead-releases with the ping, on Mason's go.
+
+## 0.1.19 work: level, damage and vehicles with real delay (2026-12-25 report)
+
+Two players on 0.1.18-beta over the internet: joiner stays level 1, does no
+damage, can't loot; host stuck in vehicles; zombies out of sync. The 0.1.18
+combat tests had no network delay, which hid most of this. Everything here was
+tested with two games and 40 ms each way + 5 ms jitter (`relay.py`).
+**`sdmp.ps1` still tests without delay.**
+
+- **Joiner's guns pointed at the ground:** the arm pose was one weapon change
+  behind, so the muzzle counted as blocked. `BD.WS.pose` (joiner, every 100 ms)
+  compares the anim's `BlendSpaceInt` with the weapon's hand socket and calls
+  `Svr_UpdateCombatState`. Poses: rifle 1, sidearm 2, melee 3; a higher melee
+  pose (two-handed) is left alone, not verified.
+- **Joiner's melee went through zombies:** the host ran the swing but its own
+  sweep never hit. The joiner's game now reports its hits (`BD.WS.meleeHit` ->
+  `BD.MHIT` -> `BD.WS.meleeRx`), and `DN.meleeCopy` drops damage from the host's
+  copy so nothing counts twice. The damage comes from `DamageCalc` (5th
+  argument); `HitBody` doesn't expose its own. All melee weapons share
+  `BP_MeleePickup`; only the machete was swung (34, stealth 68).
+- **Kill XP** went to the host. `PK.hit`/`PK.target` make `AddXP` go to the
+  joiner who killed (signal 97). Not tested for a joiner's grenade.
+- **Level kept:** the joiner's level, XP and skills are saved per host in
+  `sdmp_progress_<hostid>.txt` (host number in `sdmp_host_id.txt`, signal 88).
+- **Vehicles:** both players sat in the driver's seat, and the handbrake stayed
+  on after the joiner got out. The host now always drives when in the car, the
+  joiner is a passenger (`BD.vehSeats`). A refused exit (car still rolling) no
+  longer leaves the joiner stuck in the driving view.
+- **Looting** worked with delay: window shows the host's items, Loot All moves
+  what fits. The joiner's own copy holds different random items; only the window
+  counts. **Vanishing zombies not reproduced**: both sides agreed after 4 kills
+  nearby and 2 kills 200 m from the joiner. Zombies are only sent within 150 m.
+- Test trap: scripts that wait a fixed second for a log line can read "nothing".
+  That looked like vanished zombies once; `zcmp.ps1` now waits for the answer.
+- **Suite, 2026-12-25:** 13 of 15 in the full run. The host quits on a fixed
+  timer; the PC was busy (joiner loads in 30-40 s, normally 23), so it quit before the
+  joiner's last check. Door failed, and loot crashed the joiner (UE4SS reading
+  the container from a test timer, most likely). Door and loot now wait for the
+  joiner (`sdmp_cdone.txt`); both then passed twice in a row.
+- Not released yet; needs Mason's go.

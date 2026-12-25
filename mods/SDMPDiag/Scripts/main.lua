@@ -4243,6 +4243,7 @@ end
 -- Weapons go through ApplyPointDamage / ApplyRadialDamage as well as plain
 -- ApplyDamage, so all three are watched.
 DN.friendlyFire = false
+local PK   -- joiners' own skills, further down
 local function dnFromPlayer(victim, inst, causer)
     local vk = safe(function() return victim:GetAddress() end, 0)
     local c = inst and safe(function() return inst:get() end, nil)
@@ -4263,7 +4264,14 @@ local function dnOnDamage(damaged, dmg, inst, causer)
     local a = safe(function() return damaged:get() end, nil)
     if not (a and safe(function() return a:IsValid() end, false)) then return end
     if className(a) ~= "BP_PlayerCharacter_C" then
-        if className(a):find("Zombie") then gameDelay(60, function() pcall(ZA.hurt, a) end) end
+        if DN.meleeCopy and select(2, pcall(DN.meleeCopy, causer)) == true then
+            pcall(function() dmg:set(0.0) end)   -- the joiner's own game reports its melee hits
+            return
+        end
+        if className(a):find("Zombie") then
+            pcall(PK.hit, a, inst, causer)
+            gameDelay(60, function() pcall(ZA.hurt, a) end)
+        end
         return
     end
     if safe(function() return a.bCanBeDamaged end, true) == false then return end   -- god mode
@@ -4304,6 +4312,14 @@ pcall(function()
         dnOnDamage(damaged, dmg, inst, causer)
     end)
 end)
+for _, f in ipairs({ "ApplyRadialDamage", "ApplyRadialDamageWithFalloff" }) do
+    pcall(RegisterHook, "/Script/Engine.GameplayStatics:" .. f, function(ctx, ...)
+        if not worldSettled() or not dnIsHost() then return end
+        local a = { ... }
+        local at = f == "ApplyRadialDamage" and 6 or 9   -- where the causer and the shooter are
+        pcall(PK.hit, nil, a[at + 1], a[at])
+    end)
+end
 RegisterConsoleCommandHandler("sdmp_friendlyfire", function()
     DN.friendlyFire = not DN.friendlyFire
     log("friendly fire is now " .. (DN.friendlyFire and "ON" or "OFF"))
@@ -4681,7 +4697,6 @@ end
 -- A new build then sends a second forward whose Guid is the item's BuildUID.
 -- Reliable RPCs arrive in order, so the host pairs them up.
 BD.NEW, BD.MOVE = 0x53444D42, 0x53444D4D
-local PK   -- joiners' own skills, further down
 local function bdHash(str)
     local h = 2166136261
     for i = 1, #str do
@@ -4755,6 +4770,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.DLG then gameDelay(50, function() pcall(BD.NPC.rx, who, u) end); return end
     if u.A == BD.OPEN then gameDelay(50, function() pcall(BD.NPC.openRx, who, u) end); return end
     if u.A == BD.WSTAT then pcall(BD.wstatRx, who, u); return end
+    if u.A == BD.MHIT then gameDelay(1, function() local ok, e = pcall(BD.WS.meleeRx, who, u); if not ok then log("WPN: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
@@ -5032,6 +5048,18 @@ BD.WS.tick = function()
                 local good, e = pcall(BD.WS.answer, ctx, tag, found, lo, hi)
                 if not good and not BD.WS.err then BD.WS.err = true; log("WPN: stat error " .. tostring(e):sub(1, 160)) end
             end)
+            if p:find("Melee") then
+                for _, f in ipairs({ "HitBody", "HitHead" }) do
+                    pcall(RegisterHook, p .. ":" .. f, function(ctx, victim)
+                        local good, e = pcall(BD.WS.meleeHit, ctx, victim)
+                        if not good and not BD.WS.merr then BD.WS.merr = true; log("WPN: melee error " .. tostring(e):sub(1, 160)) end
+                    end)
+                end
+                -- the final damage (crit, stealth, wear counted in), worked out just before the hit
+                pcall(RegisterHook, p .. ":DamageCalc", function(ctx, dmg, power, head, target, final)
+                    if not dnIsHost() then BD.WS.mdmg = tonumber(safe(function() return final:get() end, nil)) end
+                end)
+            end
             if p:find("Firearm") then
                 pcall(RegisterHook, p .. ":MC_WeaponEffects", function(ctx)
                     local good, e = pcall(BD.WS.shot, ctx)
@@ -5087,6 +5115,98 @@ BD.WS.tick = function()
         if BD.WS.saidN <= 12 then log(("WPN: stats of %s -> %d sent"):format(className(w), nf)) end
     end
 end
+-- Melee is swept on both machines, but only the host's sweep does damage, and
+-- over a real connection the host's copy of the swing often doesn't sweep at
+-- all: the joiner's blade went through zombies. The joiner's own game knows
+-- what it hit and for how much, so it tells the host.
+--   B = damage * 10 * 1000 + class hash % 1000, C/D = where the victim stands
+BD.MHIT = 0x53444D48
+BD.WS.meleeHit = function(ctx, victim)
+    if dnIsHost() then return end
+    local w = ctx:get()
+    local me = safe(function() return w:GetOwner() end, nil)
+    if not dnValid(me) or className(me) ~= "BP_PlayerCharacter_C" or not safe(function() return me:IsLocallyControlled() end, false) then return end
+    local v = safe(function() return victim:get() end, nil)
+    local d = BD.WS.mdmg or 0
+    BD.WS.mdmg = nil
+    if not dnValid(v) or d <= 0 then return end
+    local l = v:K2_GetActorLocation()
+    local ok = bdForward(me, me.BP_JigMultiplayer, { A = BD.MHIT, B = math.floor(math.min(d, 9999) * 10 + 0.5) * 1000 + bdHash(className(v)) % 1000, C = bdI32(l.X), D = bdI32(l.Y) })
+    BD.WS.mhN = (BD.WS.mhN or 0) + 1
+    if BD.WS.mhN <= 3 then log(("WPN: my melee hit on %s for %.0f -> host %s"):format(className(v), d, tostring(ok))) end
+end
+BD.WS.meleeRx = function(who, u)
+    local d, h = (u.B // 1000) / 10, u.B % 1000
+    local wl = who:K2_GetActorLocation()
+    local best, bd = nil, 400 * 400
+    for _, c in ipairs(safe(function() return FindAllOf("Character") end, nil) or {}) do
+        if dnValid(c) and bdHash(className(c)) % 1000 == h and c:GetAddress() ~= who:GetAddress() then
+            local l = c:K2_GetActorLocation()
+            local r = (l.X - u.C)^2 + (l.Y - u.D)^2
+            if r < bd and (l.X - wl.X)^2 + (l.Y - wl.Y)^2 < 800 * 800 then best, bd = c, r end
+        end
+    end
+    if best then
+        BD.WS.mhNow = true
+        pcall(function() StaticFindObject("/Script/Engine.Default__GameplayStatics"):ApplyDamage(best, d, nil, who, StaticFindObject("/Script/Engine.DamageType")) end)
+        BD.WS.mhNow = false
+    end
+    BD.WS.mrN = (BD.WS.mrN or 0) + 1
+    if BD.WS.mrN <= 3 then log(("WPN: joiner's melee hit for %.0f -> %s"):format(d, best and className(best) or "nobody there")) end
+end
+-- host: is this damage from the host's own copy of a joiner's melee swing?
+DN.meleeCopy = function(causer)
+    if BD.WS.mhNow then return false end
+    local a = causer and safe(function() return causer:get() end, nil)
+    local cls = StaticFindObject(BD.WS.cls[2])
+    if not dnValid(cls) then return false end
+    for _ = 1, 3 do
+        if not dnValid(a) then return false end
+        if className(a) == "BP_PlayerCharacter_C" then
+            if a:IsLocallyControlled() then return false end
+            local t = {}
+            a:GetCurrentActiveWeapon(t)
+            local w = t.EquippedWeapon
+            return dnValid(w) and w:IsA(cls)
+        end
+        if not a:IsA(cls) then return false end   -- a grenade or a car, not the blade
+        a = safe(function() return a:GetOwner() end, nil)
+    end
+    return false
+end
+-- A joiner's game picks the arm pose for a weapon the moment the key is
+-- pressed, but the host's answer that the weapon is in the hand comes a round
+-- trip later. So over a real connection the pose was always one step behind:
+-- drawing a gun gave the empty-handed pose, putting it away the gun pose. Aimed
+-- like that a long gun points into the ground, and the game says "weapon muzzle
+-- blocked". Set the right pose once the weapon is really there.
+BD.WS.POSE = { Rifle_Hand = 1, Sidearm_Hand = 2, Melee_Hand = 3 }
+BD.WS.pose = function()
+    if dnIsHost() then return end
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    local ai = safe(function() return me.Mesh:GetAnimInstance() end, nil)
+    local cur = dnValid(ai) and safe(function() return ai.BlendSpaceInt end, nil)
+    local a = {}
+    if type(cur) ~= "number" or not pcall(function() me:GetCurrentActiveWeapon(a) end) then return end
+    local w, want = a.EquippedWeapon, nil
+    if dnValid(w) then
+        want = BD.WS.POSE[safe(function() return w:GetAttachParentSocketName():ToString() end, "") or ""]
+        if want then BD.WS.lastPose = want end
+        if want == 3 and cur > 3 then want = nil end   -- another melee pose: the game's own
+    elseif cur ~= 0 and cur == BD.WS.lastPose then
+        want = 0   -- the pose of the weapon that was just put away
+    end
+    if not want or want == cur then BD.WS.poseN = 0; return end
+    BD.WS.poseN = (BD.WS.poseN or 0) + 1
+    if BD.WS.poseN < 3 or os.clock() - (BD.WS.poseT or 0) < 0.8 then return end
+    BD.WS.poseT, BD.WS.poseN = os.clock(), 0
+    local ok = pcall(function() me:Svr_UpdateCombatState(want) end)
+    BD.WS.poseC = (BD.WS.poseC or 0) + 1
+    if BD.WS.poseC <= 5 then log(("WPN: arm pose was %d with %s, set %d -> %s"):format(cur, dnValid(w) and className(w) or "empty hands", want, tostring(ok))) end
+end
+gameLoop(100, function() pcall(BD.WS.pose) end)
 -- Only the shooter's own game plays the shot. Everyone else gets the muzzle
 -- flash (MC_WeaponEffects) without a sound, so play the gun's own shot there.
 BD.WS.shot = function(ctx)
@@ -5465,13 +5585,56 @@ BD.vehFind = function(u)
     end
     return best
 end
+-- Who sits where. The host's own game always makes the host the driver, so a
+-- joiner in the same car is a passenger for as long as the host is in it; with
+-- only joiners in it, whoever got in first drives. 0 = driver, 1 = front
+-- right, 2 = behind the driver, 3 = back right.
+BD.vehHostIn = function(v)
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    local a = dnValid(me) and safe(function() return me:GetAttachParentActor() end, nil)
+    return a and dnValid(a) and a:GetAddress() == v:GetAddress() or false
+end
+BD.vehPlace = function(seat)
+    local n = BD.vehHostIn(seat.v) and 1 or 0
+    for _, s in pairs(BD.vh.seat) do
+        if s ~= seat and s.n < seat.n and dnValid(s.v) and dnValid(s.who) and s.v:GetAddress() == seat.v:GetAddress() then n = n + 1 end
+    end
+    return math.min(n, 3)
+end
+BD.vehSit = function(seat)
+    local v, who, place = seat.v, seat.who, BD.vehPlace(seat)
+    if seat.place == place then return end
+    seat.place = place
+    local seatComp = safe(function() return v.PlayerLocation end, nil)
+    local how = "seat"
+    if not (dnValid(seatComp) and pcall(function() who:K2_AttachToComponent(seatComp, FName("None"), 2, 2, 1, false) end)) then
+        how = "car origin (no seat found)"
+        pcall(function() who:K2_AttachToActor(v, FName("None"), 2, 2, 1, false) end)
+    elseif place > 0 then
+        local y = safe(function() return seatComp.RelativeLocation.Y end, -44) or -44
+        pcall(function() who:K2_SetActorRelativeLocation({ X = place >= 2 and -90 or 0, Y = place % 2 == 1 and -2 * y or 0, Z = 0 }, false, {}, true) end)
+    end
+    log(("VH: joiner is %s %s, attached at the %s"):format(place == 0 and "driving" or "a passenger in", className(v), how))
+end
+-- host: swap seats when the host gets in or out, and forget joiners who left
+BD.vehSeats = function()
+    for k, s in pairs(BD.vh.seat) do
+        if not (dnValid(s.v) and dnValid(s.who)) then
+            BD.vh.seat[k] = nil
+        else
+            BD.vehSit(s)
+        end
+    end
+end
 BD.vehRx = function(who, u)
     local key = who:GetAddress()
     local seat = BD.vh.seat[key]
     if u.A == BD.VEH_IN then
         local v = BD.vehFind(u)
         if not v then log("VH: a joiner got into a vehicle I can't find"); return end
-        BD.vh.seat[key] = { v = v, who = who }
+        BD.vh.n = (BD.vh.n or 0) + 1
+        BD.vh.seat[key] = { v = v, who = who, n = BD.vh.n }
         pcall(function() who.CharacterMovement:DisableMovement() end)
         pcall(function() who:SetActorEnableCollision(false) end)
         -- Seat them where the game seats a driver: its PlayerLocation scene
@@ -5479,14 +5642,9 @@ BD.vehRx = function(who, u)
         -- actor itself put the character's middle at the car's floor-level
         -- origin, legs under the car, and that attachment replicates to
         -- everyone, the joiner included.
-        local seatComp = safe(function() return v.PlayerLocation end, nil)
-        local how = "seat"
-        if not (dnValid(seatComp) and pcall(function() who:K2_AttachToComponent(seatComp, FName("None"), 2, 2, 1, false) end)) then
-            how = "car origin (no seat found)"
-            pcall(function() who:K2_AttachToActor(v, FName("None"), 2, 2, 1, false) end)
-        end
-        log("VH: joiner is driving " .. className(v) .. ", attached at the " .. how)
+        BD.vehSit(BD.vh.seat[key])
     elseif u.A == BD.VEH_INPUT and seat and dnValid(seat.v) then
+        if BD.vehPlace(seat) ~= 0 then return end   -- a passenger's keys do nothing
         local mc = BD.vehMove(seat.v)
         if not dnValid(mc) then return end
         local b = u.B
@@ -5500,10 +5658,13 @@ BD.vehRx = function(who, u)
         pcall(function() mc:SetHandbrakeInput(hand) end)
         BD.vh.inputs = (BD.vh.inputs or 0) + 1
     elseif u.A == BD.VEH_OUT and seat then
+        local place = BD.vehPlace(seat)
         BD.vh.seat[key] = nil
         local v = seat.v
         local mc = dnValid(v) and BD.vehMove(v)
-        if dnValid(mc) then
+        -- only park the car when its driver leaves: the handbrake used to go on
+        -- under a host who was still sitting in it, and nothing let it off
+        if place == 0 and dnValid(mc) then
             pcall(function() mc:SetThrottleInput(0.0) end); pcall(function() mc:SetSteeringInput(0.0) end)
             pcall(function() mc:SetHandbrakeInput(true) end)
         end
@@ -5511,7 +5672,8 @@ BD.vehRx = function(who, u)
         local l = dnValid(v) and safe(function() return v:K2_GetActorLocation() end, nil)
         local r = dnValid(v) and safe(function() return v:GetActorRightVector() end, nil)
         if l and r then
-            pcall(function() who:K2_TeleportTo({ X = l.X - r.X * 250, Y = l.Y - r.Y * 250, Z = l.Z + 120 }, who:K2_GetActorRotation()) end)
+            local side = (place % 2 == 1) and -250 or 250   -- passengers on the right get out on the right
+            pcall(function() who:K2_TeleportTo({ X = l.X - r.X * side, Y = l.Y - r.Y * side, Z = l.Z + 120 }, who:K2_GetActorRotation()) end)
         end
         pcall(function() who:SetActorEnableCollision(true) end)
         pcall(function() who.CharacterMovement:SetMovementMode(1, 0) end)
@@ -6016,8 +6178,32 @@ PK.refresh = function()
     end
     PK.idx, PK.ctx = idx, {}
 end
+-- A dying zombie gives its XP to GetPlayerController(0): always the host. The
+-- damage call names the shooter and the zombie asks inside that same call, so
+-- remember a joiner's hit just long enough to answer with the joiner instead.
+PK.hit = function(z, inst, causer)   -- z = nil: an explosion, any zombie
+    PK.kill = nil
+    if not PK.on then return end
+    local e
+    local a = causer and safe(function() return causer:get() end, nil)
+    for _ = 1, 3 do
+        if not dnValid(a) then break end
+        if className(a) == "BP_PlayerCharacter_C" then e = PK.idx[a:GetAddress()]; if not e then return end; break end
+        a = safe(function() return a:GetOwner() end, nil)
+    end
+    if not e then
+        local c = inst and safe(function() return inst:get() end, nil)
+        local p = dnValid(c) and safe(function() return c.Pawn end, nil)
+        e = dnValid(p) and PK.idx[p:GetAddress()] or nil
+    end
+    if e then PK.kill = { z = z and z:GetAddress(), e = e, t = os.clock() } end
+end
 PK.target = function(w)
     local a = w:GetAddress()
+    if PK.kill then
+        if os.clock() - PK.kill.t > 0.1 then PK.kill = nil
+        elseif PK.kill.z == a or (not PK.kill.z and className(w):find("Zombie")) then return PK.kill.e.i end
+    end
     local c = PK.ctx[a]
     if c == nil then
         c = false
@@ -6062,6 +6248,21 @@ PK.hook = function()
             PK.pend[key].xp[k] = (PK.pend[key].xp[k] or 0) + v
         end) then okx = okx + 1 end
     end
+    -- host: level XP for a joiner's kill. Quest XP comes through here as well
+    -- but has its own message (PK.rwHook), so only while a kill is going on.
+    local okl = pcall(RegisterHook, "/Game/Blueprints/Components/LevellingComponent.LevellingComponent_C:AddXP", function(ctx, amt)
+        local k = PK.kill
+        if not k or os.clock() - k.t > 0.1 then return end
+        local o = safe(function() return ctx:get():GetOwner() end, nil)
+        local p = dnValid(o) and safe(function() return o.Pawn end, nil)
+        if not dnValid(p) or p:GetAddress() ~= k.e.p:GetAddress() then return end
+        local v = math.min(math.floor((safe(function() return amt:get() end, 0) or 0) * 100 + 0.5), 999999)
+        if v <= 0 then return end
+        local ok2 = pcall(function() p:Client_UpdateOxygenUI(PK.OXY - (PK.KXK * 1000000 + v)) end)
+        PK.killN = (PK.killN or 0) + 1
+        if PK.killN <= 3 then log(("PERK: %.1f XP for a joiner's kill sent to them -> %s"):format(v / 100, tostring(ok2))) end
+    end)
+    if not okl then log("PERK: no kill XP hook") end
     -- joiner: pick the XP up again
     local oko = pcall(RegisterHook, "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:Client_UpdateOxygenUI", function(ctx, oxy)
         if dnIsHost() then return end
@@ -6073,6 +6274,8 @@ PK.hook = function()
         local xp = (n - k * 1000000) / 1000
         if k == BD.TH.K then pcall(BD.TH.gotValue, n - k * 1000000) end
         if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
+        if k == PK.KXK then pcall(PK.gotLevelXP, me, (n - k * 1000000) / 100, "a kill") end
+        if k == PK.HIDK then PK.hostId = math.floor(n - k * 1000000 + 0.5) end
         if k >= WS.K0 and k <= WS.K0 + 5 then pcall(WS.rx, k - WS.K0, n - k * 1000000) end
         local sk = PK.XP[k]
         local comp = sk and PK.compOf(safe(function() return me.Controller end, nil) or dnLocalPC(), "PassiveSkillsComponent_C")
@@ -6093,7 +6296,7 @@ end
 -- host's AddXP on the joiner's controller copy never reaches them. Send the
 -- amount down the oxygen carrier as k = PK.LVK; the joiner adds it with its
 -- own AddXP + Event_levelBar (which applies the pending XP to the bar).
-PK.LVK = 90
+PK.LVK, PK.KXK, PK.HIDK = 90, 97, 88
 PK.RW_CLS = "/Game/Quests/Events/Reward/Quest_Event_RewardPlayerXP.Quest_Event_RewardPlayerXP_C"
 PK.rwHook = function()
     if PK.rwHooked then return end
@@ -6115,7 +6318,7 @@ PK.rwHook = function()
     PK.rwHooked = ok
     log("PERK: quest XP reward hook -> " .. tostring(ok))
 end
-PK.gotLevelXP = function(me, amt)
+PK.gotLevelXP = function(me, amt, what)
     local pc = safe(function() return me.Controller end, nil)
     if not dnValid(pc) then pc = dnLocalPC() end
     local lc = dnValid(pc) and safe(function() return pc.LevellingComponent end, nil)
@@ -6124,7 +6327,7 @@ PK.gotLevelXP = function(me, amt)
     local ok = pcall(function() lc:AddXP(amt + 0.0, false, {}) end)
     pcall(function() lc:Event_levelBar() end)
     PK.lvGot = (PK.lvGot or 0) + 1
-    log(("PERK: host sent a quest reward of %d XP -> %s (xp %.0f before)"):format(amt, tostring(ok), before or 0))
+    if PK.lvGot <= 12 then log(("PERK: host sent %s of %.1f XP -> %s (xp %.0f before)"):format(what and what .. "'s reward" or "a quest reward", amt, tostring(ok), before or 0)) end
 end
 PK.flush = function()
     pcall(PK.rwHook)
@@ -6211,6 +6414,104 @@ PK.rx = function(who, u)
 end
 gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook); pcall(BD.NPC.openHook); pcall(WS.hostSend); pcall(SL.hook) end)
 gameLoop(3000, function() pcall(PK.send) end)
+-- A joiner's level, XP and skills live on the joiner's own machine and nothing
+-- kept them: every new session started over at whatever their own save had.
+-- The joiner keeps them in a small file per host (the host sends a number that
+-- stays the same for its game) and puts them back after joining.
+PK.dir = function()
+    local src = debug.getinfo(1, "S").source or ""
+    return src:match("^@(.*)[/\\]Scripts[/\\]main%.lua$") or "ue4ss/Mods/SDMPDiag"
+end
+PK.myHostId = function()
+    if PK.hidMine then return PK.hidMine end
+    local path = PK.dir() .. "\\sdmp_host_id.txt"
+    local f = io.open(path, "r")
+    local n = f and tonumber(f:read("*l") or "")
+    if f then f:close() end
+    if not n then
+        math.randomseed(os.time())
+        n = math.random(100000, 999999)
+        f = io.open(path, "w")
+        if f then f:write(tostring(n)); f:close() end
+    end
+    PK.hidMine = math.floor(n)
+    return PK.hidMine
+end
+PK.sendHostId = function()
+    if not (PK.on and dnIsHost()) then return end
+    PK.hidN = PK.hidN or {}
+    for a, e in pairs(PK.idx) do
+        local n = (PK.hidN[a] or 0) + 1
+        PK.hidN[a] = n
+        if (n <= 5 or n % 5 == 0) and dnValid(e.p) then
+            pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (PK.HIDK * 1000000 + PK.myHostId())) end)
+        end
+    end
+end
+PK.LVF = { "CurrentLevel", "CurrentMaxXP", "CurrentXP" }
+PK.progPath = function() return PK.dir() .. "\\sdmp_progress_" .. tostring(PK.hostId) .. ".txt" end
+PK.progRead = function()
+    local f = io.open(PK.progPath(), "r")
+    if not f then return nil end
+    local m, n = {}, 0
+    for line in f:lines() do
+        local k, v = line:match("^([^=]+)=(.*)$")
+        if k then m[k] = v; n = n + 1 end
+    end
+    f:close()
+    return n > 0 and m or nil
+end
+PK.progTick = function()
+    if dnIsHost() then return end
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    local lc = dnValid(me) and className(me) == "BP_PlayerCharacter_C" and safe(function() return pc.LevellingComponent end, nil)
+    if not (lc and dnValid(lc)) then return end
+    if PK.progFor ~= lc:GetAddress() then   -- a new connection: wait for this host's number
+        PK.progFor, PK.progOn, PK.hostId = lc:GetAddress(), false, nil
+        return
+    end
+    local ps, tt = PK.compOf(pc, "PassiveSkillsComponent_C"), PK.compOf(pc, "TechTreeComponent_C")
+    local fields = PK.fieldList()
+    if not (PK.hostId and ps and fields and PK.treeOk(tt)) then return end
+    local list = PK.skills()
+    if not PK.progOn then
+        PK.progOn = true
+        local m = PK.progRead()
+        if not m or not tonumber(m.CurrentLevel) then log("PERK: no co-op level kept for this host yet"); return end
+        for _, k in ipairs(PK.LVF) do pcall(function() lc[k] = tonumber(m[k]) end) end
+        pcall(function() lc.BufferXP = tonumber(m.CurrentXP) end)
+        for _, fd in ipairs(fields) do
+            local v = m["p." .. fd.n]
+            if v then pcall(function() if fd.b then ps[fd.n] = v == "true" else ps[fd.n] = tonumber(v) end end) end
+        end
+        local un = 0
+        for _, sk in ipairs(list) do
+            if m["s." .. sk.n] and safe(function() return tt:IsTechnologyUnlocked(sk.a) end, true) ~= true then
+                pcall(function() tt:UnlockTechnology(sk.a) end); un = un + 1
+            end
+        end
+        for _, k in ipairs({ "SkillPoints", "CurrentPoints" }) do
+            if tonumber(m[k]) then pcall(function() tt[k] = math.floor(tonumber(m[k])) end) end
+        end
+        pcall(function() lc:LoadComponent() end)   -- shows them on the HUD
+        PK.progLast = nil
+        log(("PERK: got my co-op level back: level %s, %.0f XP, %d skill(s) unlocked again"):format(tostring(lc.CurrentLevel), lc.CurrentXP, un))
+        return
+    end
+    local out = {}
+    for _, k in ipairs(PK.LVF) do out[#out + 1] = k .. "=" .. tostring(lc[k]) end
+    for _, fd in ipairs(fields) do out[#out + 1] = "p." .. fd.n .. "=" .. tostring(ps[fd.n]) end
+    for _, sk in ipairs(list) do
+        if safe(function() return tt:IsTechnologyUnlocked(sk.a) end, false) == true then out[#out + 1] = "s." .. sk.n .. "=1" end
+    end
+    for _, k in ipairs({ "SkillPoints", "CurrentPoints" }) do out[#out + 1] = k .. "=" .. tostring(tt[k]) end
+    local txt = table.concat(out, "\n") .. "\n"
+    if txt == PK.progLast then return end
+    local f = io.open(PK.progPath(), "w")
+    if f then f:write(txt); f:close(); PK.progLast = txt end
+end
+gameLoop(4000, function() pcall(PK.sendHostId); local ok, e = pcall(PK.progTick); if not ok and not PK.progErr then PK.progErr = true; log("PERK: " .. tostring(e):sub(1, 200)) end end)
 
 -- Crafting trace (cheap, crafting is rare): the Jig inventory already does
 -- crafting as server requests (SERVER_RequestCraftItem -> host crafts ->
@@ -6263,8 +6564,11 @@ BD.vehHook = function()
         BD.vh.mine = v
         log("VH: I got into " .. className(v) .. " -> " .. tostring(BD.vehSend(BD.VEH_IN, v)))
     end)
-    local okOut = pcall(RegisterHook, V .. "ExitVehicle", function(ctx)
+    local okOut = pcall(RegisterHook, V .. "ExitVehicle", function(ctx, can)
         if dnIsHost() or not BD.vh.mine then return end
+        -- "Cannot exit vehicle" (still rolling, or no room): we're still in it.
+        -- Telling the host we got out left us stuck in the driving view.
+        if safe(function() return can:get() end, true) == false then return end
         local v = BD.vh.mine
         BD.vh.mine = nil
         log("VH: I got out -> " .. tostring(BD.vehSend(BD.VEH_OUT, v)))
@@ -6312,6 +6616,7 @@ BD.hook = function()
         BD.vh.loop = true
         gameLoop(20, function() pcall(BD.vehKeys) end)   -- 20 ms: a released key reaches the host sooner
         gameLoop(2000, function() pcall(BD.vehGhosts) end)
+        gameLoop(300, function() if next(BD.vh.seat) then pcall(BD.vehSeats) end end)
     end
     if not BD.pkHooked then
         BD.pkHooked = pcall(RegisterHook, BD_JIG .. "CLIENT_AddActorToContainerSUCCESS", function(ctx, actor)
@@ -8186,7 +8491,7 @@ do
             end
             gameDelay(2000, function() pcall(check, "+2s") end)
             gameDelay(6000, function() pcall(check, "+6s") end)
-            gameDelay(9000, function() pcall(check, "+9s") end)
+            gameDelay(9000, function() pcall(check, "+9s"); fwrite("sdmp_cdone.txt", "1") end)
         end
     end
     A.lootWindows = function()
@@ -9089,6 +9394,7 @@ do
         if not good and not last then gameDelay(4000, function() A.gearCheck(line) end); return end   -- may be mid-change
         if not good and hud == "no HUD" and n == 0 then line = "the game had closed before the second look, the first said: " .. last end
         alog(("GEAR RESULT(client): %s -> %s"):format(line, good and "PASS" or "FAIL"))
+        if A.test ~= "loot" then fwrite("sdmp_cdone.txt", "1") end
     end
     A.cmdLua = function()
         if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end
@@ -9994,7 +10300,7 @@ do
         pcall(A.hostMapWatch)
         if A.step == "init" then
             if not A.play or A.pt then
-                fwrite("sdmp_ready.txt", "0"); fwrite("sdmp_done.txt", "0"); fwrite("sdmp_phase.txt", "0"); fwrite("sdmp_htrace.txt", "0")
+                fwrite("sdmp_ready.txt", "0"); fwrite("sdmp_done.txt", "0"); fwrite("sdmp_cdone.txt", "0"); fwrite("sdmp_phase.txt", "0"); fwrite("sdmp_htrace.txt", "0")
             end
             -- No need to get past "press any key": the listen travel reloads
             -- the map and the menu comes back up without it.
@@ -10274,6 +10580,14 @@ do
                 A.step = "quit"; console("quit"); return
             end
             if A.quit and (fread("sdmp_done.txt") or ""):find("1") then
+                -- on a busy PC the joiner loads slower and is still checking:
+                -- quitting under it failed the door test and crashed the loot one
+                if (A.test == "door" or A.test == "loot") and not (fread("sdmp_cdone.txt") or ""):find("1") then
+                    A.cwait = (A.cwait or 0) + 1
+                    if A.cwait == 1 then alog("waiting for the joiner's last check") end
+                    if A.cwait <= 40 then return end
+                    alog("the joiner's last check never came")
+                end
                 alog("client finished - quitting")
                 A.step = "quit"
                 console("quit")
@@ -10583,7 +10897,12 @@ do
             if A.test == "vehicle" then pcall(A.vhClient) end
             if A.test == "apart" then pcall(A.apClient) end
             if A.test == "walk" then pcall(A.wkClient) end
-            if (fread("sdmp_done.txt") or ""):find("1") or A.t > (A.test == "downed" and 260 or 120) then
+            local fin = (fread("sdmp_done.txt") or ""):find("1")
+            if fin and (A.test == "door" or A.test == "loot") and not (fread("sdmp_cdone.txt") or ""):find("1") then
+                A.cwait = (A.cwait or 0) + 1   -- my own last check comes first
+                if A.cwait <= 40 then fin = nil end
+            end
+            if fin or A.t > (A.test == "downed" and 260 or 120) then
                 if A.test == "downed" then DN.census("client final") end
                 A.step, A.t = "finished", 0
             end
