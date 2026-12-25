@@ -1584,4 +1584,4 @@ tested with two games and 40 ms each way + 5 ms jitter (`relay.py`).
   joiner's last check. Door failed, and loot crashed the joiner (UE4SS reading
   the container from a test timer, most likely). Door and loot now wait for the
   joiner (`sdmp_cdone.txt`); both then passed twice in a row.
-- Not released yet; needs Mason's go.
+- Released 2026-12-25 as 0.1.19-beta on Nexus (0.1.18 archived), on Mason's go.
