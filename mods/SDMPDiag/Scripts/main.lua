@@ -6716,14 +6716,14 @@ PJ.hostTick = function()
                     -- the id also means they can see the world now: dress everyone
                     CS.due[#CS.due + 1] = os.time() + 1
                     if st.died and not PJ.testReconnect then
-                        st.died = false; st.ready = true; st.kitAt = setUp
+                        st.died = false; st.ready = true; st.kitAt = setUp; PJ.anyReady = true
                         log("PJ: " .. id .. " respawned after dying - starting fresh")
                     elseif PJ.hasSave(id) then
                         st.died = false
                         st.loadAt = setUp   -- let the game set the new body's inventory up first
                         st.tries = 0
                     else
-                        st.ready = true; st.kitAt = setUp
+                        st.ready = true; st.kitAt = setUp; PJ.anyReady = true
                         log("PJ: " .. id .. " has no save yet")
                     end
                 elseif st.loadAt and now >= st.loadAt then
@@ -6749,6 +6749,7 @@ PJ.hostTick = function()
                     -- (loading again on a shortfall made it worse: one load, then accept)
                     local have = PJ.itemCount(p)
                     st.readyAt, st.ready = nil, true
+                    PJ.anyReady = true
                     log(("PJ: %s now has %d items (save had %s), health %s"):format(id, have, tostring(st.want), tostring(dnHealth(p))))
                     if have > 1 then pcall(dnNotify, "Welcome back - your things were restored", p) end
                 elseif st.kitAt and now >= st.kitAt then
@@ -8508,17 +8509,21 @@ do
         local z = A.ztest
         z.t = z.t + 1
         local cp = z.p
-        if z.t == 6 then
+        -- start once the joiner's things are loaded: the load resets build mode
+        if not z.b0 and z.t >= 6 and (PJ.anyReady or z.t >= 40) then
+            z.b0 = z.t
             z.cl = safe(function() return cp:K2_GetActorLocation() end, nil)
             z.n0 = countNear("Buildable_Campfire_C", z.cl, 1500)
             alog(("BUILD: %d campfires near the joiner before; hooks in=%s"):format(z.n0, tostring(CS.BD and CS.BD.hooked)))
             fwrite("sdmp_phase.txt", "build1")
-        elseif z.t == 16 then
+        elseif z.b0 and not z.br then
             local l = safe(function() return cp:K2_GetActorLocation() end, nil) or z.cl
             local n = countNear("Buildable_Campfire_C", l, 1500)
+            if n <= (z.n0 or 0) and z.t < z.b0 + 20 then return end   -- a slow computer needs longer
+            z.br = z.t
             alog(("BUILD RESULT joiner placed a campfire: near the joiner on the host %d -> %d (info from joiner %d, spawn requests %d) -> %s")
                 :format(z.n0 or -1, n, CS.BD.rx, CS.BD.built, n > (z.n0 or 0) and "PASS" or "FAIL"))
-        elseif z.t >= 18 and not z.done and ((fread("sdmp_phase.txt") or ""):find("build2") or z.t >= 40) then
+        elseif z.br and not z.done and ((fread("sdmp_phase.txt") or ""):find("build2") or z.t >= z.br + 20) then
             -- wait for the joiner's own check first: quitting while its delayed
             -- check was still pending crashed the joiner in UE4SS
             z.done = true
@@ -9062,12 +9067,16 @@ do
             local da = dnValid(w) and safe(function() return w.JigDataAsset end, nil)
             local cm = dnValid(da) and safe(function() return w.ContainerMother end, nil)
             local cn = dnValid(cm) and safe(function() return cm:GetFName():ToString() end, "") or ""
-            if (cn:find("^C%u") or cn:find("^JSIContainer_")) and (tonumber(w.ItemCount) or 0) > 0   -- 0 = removed, not cleaned up yet
+            local bag = cn:find("^C%u") or cn:find("^JSIContainer_")
+            if cn ~= "" and (tonumber(w.ItemCount) or 0) > 0   -- 0 = removed, not cleaned up yet
                and not BD.oldSlot(me, w) then
                 local o = {}
                 w:GetUniqueID(o)
                 local k = PJ.gkey(bdGuid(o))
-                if not mine[k] then
+                -- the magazine and round in a gun (MagContainer, ChamberContainer)
+                -- are on the host's list too, but aren't bag items
+                if not bag then if host[k] and not mine[k] then mine[k] = true; n = n + 1 end
+                elseif not mine[k] then
                     mine[k] = true; n = n + 1
                     if not host[k] then extra[#extra + 1] = bdPath(da):match("([%w_]+)$") or "?" end
                 end
@@ -9076,8 +9085,10 @@ do
         for k in pairs(host) do if not mine[k] then missing = missing + 1 end end
         local items = #extra == 0 and missing == 0 and ("ok (" .. n .. ")") or ("%d only on my screen (%s), %d only on the host"):format(#extra, table.concat(extra, " "), missing)
         local good = hud == "ok" and map == "ok" and (dur == "ok" or dur:find("^nothing")) and items:find("^ok")
-        if not good and not last then gameDelay(4000, function() A.gearCheck(true) end); return end   -- may be mid-change
-        alog(("GEAR RESULT(client): clicks %s, map %s, weapon condition %s, items %s -> %s"):format(hud, map, dur, items, good and "PASS" or "FAIL"))
+        local line = ("clicks %s, map %s, weapon condition %s, items %s"):format(hud, map, dur, items)
+        if not good and not last then gameDelay(4000, function() A.gearCheck(line) end); return end   -- may be mid-change
+        if not good and hud == "no HUD" and n == 0 then line = "the game had closed before the second look, the first said: " .. last end
+        alog(("GEAR RESULT(client): %s -> %s"):format(line, good and "PASS" or "FAIL"))
     end
     A.cmdLua = function()
         if not (A.auto or A.dev) then alog("lua: only in test runs (-sdmpauto or -sdmpdev)"); return end

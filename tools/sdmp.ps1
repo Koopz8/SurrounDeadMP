@@ -23,12 +23,14 @@ param(
     [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest,
     [switch]$Stay,
     [int]$TimeoutSec = 600,
+    [string]$Lua = "",      # test another main.lua (an older version, to compare)
+    [string]$Save = "",     # start every test from this kept joiner save (a folder)
     [string]$GameDir = "C:\Program Files (x86)\Steam\steamapps\common\SurrounDead\SurrounDead\Binaries\Win64"
 )
 
 $ErrorActionPreference = "Stop"
 $Root     = Split-Path -Parent $PSScriptRoot
-$SrcLua   = Join-Path $Root "mods\SDMPDiag\Scripts\main.lua"
+$SrcLua   = if ($Lua) { $Lua } else { Join-Path $Root "mods\SDMPDiag\Scripts\main.lua" }
 $Exe      = Join-Path $GameDir "SurrounDead-Win64-Shipping.exe"
 $ModDir   = Join-Path $GameDir "ue4ss\Mods\SDMPDiag"
 $DstLua   = Join-Path $ModDir "Scripts\main.lua"
@@ -136,6 +138,7 @@ function Copy-JoinerSave([string]$from, [string]$to) {
 }
 
 function Invoke-Test([string]$name, [bool]$stay) {
+    if ($Save) { Stop-Game; Copy-JoinerSave $Save ""; return (Invoke-TestRun $name $stay) }
     if ($name -ne "cloth" -or $stay -or -not (Test-Path $ClothFixture)) { return (Invoke-TestRun $name $stay) }
     Stop-Game
     $keep = Join-Path $RunsDir "..\fixtures\before-cloth"

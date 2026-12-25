@@ -1535,3 +1535,12 @@ All found and checked with two games on the 9900K, joiner through the relay.
 - Melee needs RMB held, then LMB; the machete does its real damage (35).
 - Probe traps: `FName`/component getters on a dead zombie's missing root crash
   the host.
+- **Suite, 2026-12-24:** the full run gave 10 of 15; walk, door, bunker, quest
+  and build failed because of the tests. The joiner started armed for the first
+  time, and `A.gearCheck` didn't count the magazine and round inside a gun
+  (`MagContainer`, `ChamberContainer`), also on 0.1.17. The build test checked at
+  a fixed second; it now waits for the joiner's save and the campfire. All five
+  then passed with an armed joiner, and walk, quest and build with a normal one.
+- `sdmp.ps1 suite <tests> -Save <folder>` starts every test from a kept joiner
+  save (`research/stage/fixtures/armed` and `plain`, 9900K only);
+  `-Lua <file>` runs another main.lua, to compare versions.
