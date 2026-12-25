@@ -2586,10 +2586,36 @@ ZA.fall = function(z, key)
         for _, c in ipairs({ 0, 1, 3, 9, 10, 11, 12, 13, 19, 20, 21, 25, 26, 27, 29 }) do m:SetCollisionResponseToChannel(c, 2) end
     end)
     pcall(function() m:SetCollisionEnabled(3) end)
+    -- a body that starts half in the ground drops through it (zombie dogs did,
+    -- so the joiner lost bodies the host could still loot)
+    local at = safe(function() return m:K2_GetComponentLocation() end, nil)
+    if at then
+        ZA.bodyAt = ZA.bodyAt or {}
+        ZA.bodyAt[key] = { X = at.X, Y = at.Y, Z = at.Z, n = 0 }
+        pcall(function() m:K2_SetWorldLocation({ X = at.X, Y = at.Y, Z = at.Z + 20 }, false, {}, true) end)
+    end
+    pcall(function() m:SetAllUseCCD(true) end)
     pcall(function() m:SetAllBodiesSimulatePhysics(true) end)
     pcall(function() m:SetSimulatePhysics(true) end)
     ZA.fallN = (ZA.fallN or 0) + 1
     if ZA.fallN <= 3 then log("ZA: dead zombie falls over -> " .. tostring(safe(function() return m:IsSimulatingPhysics(FName("None")) end, "?"))) end
+end
+-- joiner: a body that fell through the ground anyway goes back where it died
+ZA.bodyWatch = function(z, key)
+    local b = ZA.bodyAt and ZA.bodyAt[key]
+    if not b or b.n >= 4 then return end
+    local m = z.Mesh
+    local l = m:K2_GetComponentLocation()
+    if l.Z > b.Z - 250 then return end
+    b.n = b.n + 1
+    if b.n == 4 then   -- it won't stay up: lay it down without physics
+        m:SetAllBodiesSimulatePhysics(false)
+        m:SetSimulatePhysics(false)
+    end
+    m:K2_SetWorldLocation({ X = b.X, Y = b.Y, Z = b.Z + (b.n == 4 and 0 or 40 * b.n) }, false, {}, true)
+    m:SetAllPhysicsLinearVelocity({ X = 0, Y = 0, Z = 0 }, false)
+    ZA.upN = (ZA.upN or 0) + 1
+    if ZA.upN <= 5 then log(("ZA: %s's body fell through the ground (%.0f down), put back (try %d)"):format(className(z), b.Z - l.Z, b.n)) end
 end
 -- one zombie's signal, now
 ZA.hurt = function(z)
@@ -2710,7 +2736,7 @@ local function zombieSwingMirror()
                 end
                 pcall(zaCrawlerFeet, z, key)
                 local dead = zaHas(z, "IsDead?") and safe(function() return z["IsDead?"] end, false) == true
-                if dead then pcall(ZA.fall, z, key) elseif ZA.down then ZA.down[key] = nil end
+                if dead then pcall(ZA.fall, z, key); pcall(ZA.bodyWatch, z, key) elseif ZA.down then ZA.down[key] = nil; if ZA.bodyAt then ZA.bodyAt[key] = nil end end
                 local zl = safe(function() return z:K2_GetActorLocation() end, nil)
                 st.nz = st.nz + 1
                 if zl then
@@ -3022,7 +3048,13 @@ local function dnBleedOut(key, d)
     end
 end
 
+DN.bleedOut = dnBleedOut
 local function dnHostTick()
+    do  -- the host's own living body, for DN.suicide
+        local pc = dnLocalPC()
+        local me = pc and safe(function() return pc.Pawn end, nil)
+        if dnValid(me) and safe(function() return me["PlayerDead?"] end, false) ~= true then DN.hostPawn = me end
+    end
     -- put the host back in its own body if a remote death took it
     local r = DN.repossess
     if r then
@@ -4000,6 +4032,22 @@ end)
 -- menu (Continue, Load...) back up with the mouse cursor on. Every press adds
 -- another copy. Nexus bug on 0.1.9: joiner stuck behind that menu, can't
 -- move. On a joiner, take every copy down and give input back to the game.
+-- Joiner: the sky looks for its weather actor once, when it starts. A joiner's
+-- sky starts before the host's weather has arrived, finds none, and stays clear
+-- in every storm. Connect the two and run the sky's own weather startup.
+CS.joinWeather = function()
+    local w = playWeather()
+    if not w then return end
+    for _, sky in ipairs(safe(function() return FindAllOf("Ultra_Dynamic_Sky_C") end, nil) or {}) do
+        if dnValid(sky) and inPlayWorld(sky) and not dnValid(safe(function() return sky["Ultra Dynamic Weather"] end, nil)) then
+            local ok, e = pcall(function()
+                sky["Ultra Dynamic Weather"] = w
+                sky["Start Up UDW If it Exists"](sky)
+            end)
+            log("SKY: connected the joiner's sky to the host's weather -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e)))
+        end
+    end
+end
 local PAK = { t = 0, n = 0, m = 0 }
 local function pressAnyKeySweep()
     PAK.t = PAK.t + 1
@@ -4020,6 +4068,7 @@ local function pressAnyKeySweep()
     -- joiner's never did. Its sky (stuck at 9:00) kept lighting the world, so
     -- the joiner had daylight at night, and drew two skies. Unload it too.
     if PAK.t % 8 == 0 then
+        pcall(CS.joinWeather)
         for _, lv in ipairs(safe(function() return FindAllOf("LevelStreamingDynamic") end, nil) or {}) do
             if dnValid(lv) and safe(function() return lv.bShouldBeLoaded end, false)
                and safe(function() return lv:GetWorldAssetPackageFName():ToString() end, ""):find("/Levels/MainMenu$") then
@@ -4126,6 +4175,13 @@ local function joinerRespawnSweep()
         pcall(fixInput2)
         pcall(buildUI)
         gameDelay(1500, function() pcall(dnNotify, "You're back - next to your partner", me) end)
+        -- the new HUD says level 1 until the next level-up: show the real one
+        gameDelay(3000, function()
+            local lc = dnValid(pc) and safe(function() return pc.LevellingComponent end, nil)
+            if not dnValid(lc) then return end
+            pcall(function() lc.BufferXP = lc.CurrentXP; lc:LoadComponent() end)
+            log(("RS: level on the HUD again: %s, %s XP"):format(tostring(lc.CurrentLevel), tostring(lc.CurrentXP)))
+        end)
     end
     if addr then RS.pawn = addr end
 end
@@ -4370,6 +4426,7 @@ gameLoop(250, function()
             pcall(clothingSync)
             pcall(CS.QP.hostTick)
             pcall(todHostTick)
+            pcall(DN.keepTick)
             local ok, err = pcall(dnHostTick)
             if not ok then log("DN host error: " .. tostring(err)) end
         end
@@ -4771,6 +4828,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.OPEN then gameDelay(50, function() pcall(BD.NPC.openRx, who, u) end); return end
     if u.A == BD.WSTAT then pcall(BD.wstatRx, who, u); return end
     if u.A == BD.MHIT then gameDelay(1, function() local ok, e = pcall(BD.WS.meleeRx, who, u); if not ok then log("WPN: " .. tostring(e):sub(1, 150)) end end); return end
+    if u.A == BD.INF.TAG then gameDelay(1, function() local ok, e = pcall(BD.INF.rx, who, u); if not ok then log("INF: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
@@ -5032,9 +5090,11 @@ end
 -- host: runs after FindStat; the parameters are the tag, found, min, max
 BD.WS.answer = function(ctx, tag, found, lo, hi)
     if not dnIsHost() then return end
+    BD.WS.copyAt = nil
     local w = ctx:get()
     local o = safe(function() return w:GetOwner() end, nil)
     if not dnValid(o) or className(o) ~= "BP_PlayerCharacter_C" or safe(function() return o:IsLocallyControlled() end, true) then return end
+    BD.WS.copyAt = os.clock()   -- maybe the host's copy of a joiner's swing (see BD.INF.hook)
     local t = BD.WS.got[o:GetAddress()]
     t = t and t[bdHash(className(w))]
     local v = t and t[(tag:get().TagName:ToString():gsub("^Jig%.Stat%.", ""))]
@@ -5174,6 +5234,174 @@ DN.meleeCopy = function(causer)
     end
     return false
 end
+-- Infestations (the growths you destroy). Nothing about them is replicated:
+-- each machine has its own copy with its own health. A joiner's hits only
+-- counted on the joiner's copy, and hitting it made that copy send out waves of
+-- zombies that existed for the joiner alone. The host's copies are the real
+-- ones now: the joiner's hits go to the host, health and "destroyed" come back.
+--   to the host: A = "SDIF", B = key, C = damage * 10
+--   to the joiner: oxygen carrier k = K, value = key * 100 + health (0 =
+--   destroyed, 1..98 = share of full, 99 = untouched)
+BD.INF = { TAG = 0x53444946, K = 89, sent = {}, want = {}, hooked = false, n = 0 }
+BD.INF.key = function(a)
+    local l = a:K2_GetActorLocation()
+    return bdHash(("%d,%d,%d"):format(math.floor(l.X / 10 + 0.5), math.floor(l.Y / 10 + 0.5), math.floor(l.Z / 10 + 0.5))) % 9973
+end
+BD.INF.all = function()
+    local out = {}
+    for _, a in ipairs(safe(function() return FindAllOf("BP_Infestation_C") end, nil) or {}) do
+        if dnValid(a) and CS.inPlayWorld(a) then out[#out + 1] = a end
+    end
+    return out
+end
+BD.INF.find = function(key)
+    for _, a in ipairs(BD.INF.all()) do if BD.INF.key(a) == key then return a end end
+end
+BD.INF.hook = function()
+    local base = "/Game/Infestation/BP_Infestation.BP_Infestation_C"
+    if BD.INF.hooked or not dnValid(StaticFindObject(base)) then return end
+    local ok, e = pcall(RegisterHook, base .. ":Damage_Object", function(ctx, dmg, causer)
+        local a = ctx:get()
+        local d = tonumber(safe(function() return dmg:get() end, 0)) or 0
+        if dnIsHost() then
+            -- the host replays a joiner's melee swing and books the hit as the
+            -- host player's own; the joiner reports the real one, so undo it
+            local at = BD.WS.copyAt
+            BD.WS.copyAt = nil
+            local c = safe(function() return causer:get() end, nil)
+            if at and os.clock() - at < 0.05 and d > 0 and not a["IsDestroyed?"] and c and dnValid(c)
+               and className(c) == "BP_PlayerCharacter_C" and c:IsLocallyControlled() then
+                local dc = a.DamageComponent
+                dc.CurrentHealth = math.min(dc.CurrentHealth + d, dc.StandardHealthValue)
+            end
+            return
+        end
+        local pc = dnLocalPC()
+        local me = pc and safe(function() return pc.Pawn end, nil)
+        if d <= 0 or not dnValid(me) then return end
+        -- only what this player did: the causer is the player or something they own
+        local c, mine = safe(function() return causer:get() end, nil), false
+        for _ = 1, 3 do
+            if not (c and dnValid(c)) then break end
+            if c:GetAddress() == me:GetAddress() then mine = true; break end
+            c = safe(function() return c:GetOwner() end, nil)
+        end
+        if not mine then return end
+        local sent = bdForward(me, me.BP_JigMultiplayer, { A = BD.INF.TAG, B = BD.INF.key(a), C = math.floor(math.min(d, 99999) * 10 + 0.5), D = 0 })
+        BD.INF.n = BD.INF.n + 1
+        if BD.INF.n <= 3 then log(("INF: my hit on %s for %.0f -> host %s"):format(className(a), d, tostring(sent))) end
+    end)
+    BD.INF.hooked = ok   -- the class can still be loading: tried again next second
+    BD.INF.hN = (BD.INF.hN or 0) + 1
+    if ok or BD.INF.hN == 1 then log("INF: damage hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120))) end
+end
+-- host: a joiner hit one
+BD.INF.rx = function(who, u)
+    local a, d = BD.INF.find(u.B), u.C / 10
+    if a and not a["IsDestroyed?"] then
+        local l, w = a:K2_GetActorLocation(), who:K2_GetActorLocation()
+        if (l.X - w.X)^2 + (l.Y - w.Y)^2 > 40000^2 then a = nil end
+    end
+    BD.INF.n = BD.INF.n + 1
+    if a and not a["IsDestroyed?"] then
+        local e = PK.idx and PK.idx[who:GetAddress()]
+        if e then PK.kill = { z = a:GetAddress(), e = e, t = os.clock() } end   -- its XP is the joiner's
+        a:Damage_Object(d, who, who.Controller)
+    end
+    if BD.INF.n <= 5 then log(("INF: joiner's hit for %.0f -> %s, health now %s"):format(d, a and className(a) or "nothing there", a and tostring(safe(function() return a.DamageComponent.CurrentHealth end, "?")) or "-")) end
+    BD.INF.hostTick()
+end
+BD.INF.share = function(a)
+    if a["IsDestroyed?"] then return 0 end
+    local dc = a.DamageComponent
+    local r = dc.CurrentHealth / dc.StandardHealthValue
+    if r >= 1 then return 99 end
+    return math.max(1, math.min(98, math.floor(r * 98 + 0.5)))
+end
+BD.INF.hostTick = function()
+    if not (PK.on and next(PK.idx or {})) then return end
+    BD.INF.t = (BD.INF.t or 0) + 1
+    if BD.INF.t % 30 == 0 then BD.INF.sent = {} end   -- all of it again now and then
+    local list = BD.INF.all()
+    for _, a in ipairs(list) do
+        -- a random one stands only on the host, so the joiner gets it from the
+        -- network; the others so that their loot can be opened
+        if not DR.rep[a:GetAddress()] and (a["RandomInfestation?"] or a["IsDestroyed?"]) then
+            pcall(function() a:SetReplicates(true) end)
+            pcall(function() a:ForceNetUpdate() end)
+            DR.rep[a:GetAddress()] = true
+        end
+    end
+    for body, e in pairs(PK.idx) do
+        if dnValid(e.p) then
+            local s = BD.INF.sent[body] or {}
+            BD.INF.sent[body] = s
+            for _, a in ipairs(list) do
+                local k, v = BD.INF.key(a), BD.INF.share(a)
+                if s[k] ~= v and (v ~= 99 or s[k]) then
+                    if pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.INF.K * 1000000 + k * 100 + v)) end) then s[k] = v end
+                end
+            end
+        end
+    end
+end
+-- joiner: the host's state of one
+BD.INF.told = function(v)
+    BD.INF.want[v // 100] = v % 100
+    gameDelay(20, function() pcall(BD.INF.apply) end)
+end
+BD.INF.apply = function()
+    if not next(BD.INF.want) then return end
+    for _, a in ipairs(BD.INF.all()) do
+        local v = BD.INF.want[BD.INF.key(a)]
+        if v == 0 and not a["IsDestroyed?"] then
+            -- the way a loaded save does it: no waves, no reward, just gone
+            local ok = pcall(function() a:Event_OnDestroyed(nil, true) end)
+            pcall(function() a.DamageComponent.CurrentHealth = 0.0 end)
+            BD.INF.dN = (BD.INF.dN or 0) + 1
+            if BD.INF.dN <= 5 then log(("INF: %s is destroyed on the host -> here too %s"):format(className(a), tostring(ok))) end
+        elseif v and v > 0 and not a["IsDestroyed?"] then
+            local dc = a.DamageComponent
+            local h = v == 99 and dc.StandardHealthValue or dc.StandardHealthValue * v / 98
+            if math.abs(dc.CurrentHealth - h) > 0.5 then dc.CurrentHealth = h end
+        end
+    end
+end
+BD.INF.joinTick = function()
+    for _, a in ipairs(BD.INF.all()) do
+        -- no damage of its own here (it still notices hits, see the hook)
+        local dc = a.DamageComponent
+        if dnValid(dc) and dc["CanDamage?"] then
+            dc["CanDamage?"] = false
+            pcall(function() a.WavesOfEnemies.WaveInfo_10_E79D63BF4C6478DEF9003E9774D98EE9:Empty() end)   -- no waves of its own
+        end
+        -- a random one this machine rolled for itself isn't on the host
+        if a["RandomInfestation?"] and a:GetLocalRole() == 3 then
+            log("INF: removed a random infestation only this machine had")
+            a:K2_DestroyActor()
+        end
+    end
+    BD.INF.apply()
+end
+-- joiner: zombies its own game made up. Only the host's zombies are real, and
+-- one of these can't be seen, shot or looted by anyone else.
+ZA.ownSweep = function()
+    for _, z in ipairs(CS_allZombies()) do
+        if ZA.ok(z) and safe(function() return z:GetLocalRole() end, 0) == 3 then
+            ZA.ownN = (ZA.ownN or 0) + 1
+            local cn = className(z)
+            local ok = pcall(function() z:K2_DestroyActor() end)
+            if ZA.ownN <= 10 then log(("ZA: removed a %s only this machine had -> %s"):format(cn, tostring(ok))) end
+        end
+    end
+end
+gameLoop(1000, function()
+    if not worldSettled() then return end
+    BD.INF.hook()
+    local ok, e = pcall(dnIsHost() and BD.INF.hostTick or BD.INF.joinTick)
+    if not ok and not BD.INF.err then BD.INF.err = true; log("INF: " .. tostring(e):sub(1, 200)) end
+end)
+gameLoop(250, function() if worldSettled() and not dnIsHost() then pcall(ZA.ownSweep) end end)
 -- A joiner's game picks the arm pose for a weapon the moment the key is
 -- pressed, but the host's answer that the weapon is in the hand comes a round
 -- trip later. So over a real connection the pose was always one step behind:
@@ -5692,6 +5920,194 @@ BD.vehSend = function(code, v, b, c)
     local l = safe(function() return v:K2_GetActorLocation() end, nil) or { X = 0, Y = 0 }
     return bdForward(me, jig, { A = code, B = bdHash(className(v)), C = bdI32(l.X), D = bdI32(l.Y) })
 end
+-- Fuel, damage and paint are rolled by each game on its own, so a joiner saw
+-- another colour, 0% fuel and a smoking wreck. Four times a second the host
+-- tells each joiner about the vehicle nearest to them (k = 99): fuel % x
+-- health % x colour x a check digit of the class.
+BD.VK = 99
+BD.vehCars = function()
+    local now = os.clock()
+    if now - (BD.vh.carsAt or -10) > 2 then
+        BD.vh.carsAt, BD.vh.cars = now, {}
+        for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
+            if dnValid(v) and not BD.vh.ghost[v:GetAddress()] then BD.vh.cars[#BD.vh.cars + 1] = { v = v, h = bdHash(className(v)) % 9 } end
+        end
+    end
+    return BD.vh.cars
+end
+BD.vehNear = function(p, h, max)
+    local l = safe(function() return p:K2_GetActorLocation() end, nil)
+    local best, bd = nil, (max or 3000) ^ 2
+    for _, c in ipairs(l and BD.vehCars() or {}) do
+        if dnValid(c.v) and (not h or c.h == h) then
+            local k = safe(function() return c.v:K2_GetActorLocation() end, nil)
+            local d = k and ((k.X - l.X) ^ 2 + (k.Y - l.Y) ^ 2) or 1e18
+            if d < bd then best, bd = c, d end
+        end
+    end
+    return best
+end
+BD.vehTell = function()
+    if not PK.on then return end
+    BD.vh.told = BD.vh.told or {}
+    local now = os.clock()
+    for a, e in pairs(PK.idx or {}) do
+        local c = dnValid(e.p) and BD.vehNear(e.p, nil, 3000)
+        if c then
+            local f, h = safe(function() return c.v.FuelComponent end, nil), safe(function() return c.v.VehicleHealthComponent end, nil)
+            local function pct(o, cur, max)
+                local x = safe(function() return o[cur] / o[max] end, 1) or 1
+                return x <= 0 and 0 or math.max(1, math.min(100, math.floor(x * 100 + 0.5)))
+            end
+            local col = math.max(0, math.min(9, math.floor(safe(function() return c.v.VehicleColor end, 0) or 0)))
+            local val = ((pct(f, "CurrentFuel", "MaxFuel") * 101 + pct(h, "CurrentHealth", "MaxHealth")) * 10 + col) * 9 + c.h
+            local t = BD.vh.told[a]
+            if not t or t.v ~= val or now - t.at > 3 then
+                BD.vh.told[a] = { v = val, at = now }
+                pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.VK * 1000000 + val)) end)
+            end
+        end
+    end
+end
+-- joiner: the numbers for the vehicle nearest to us
+BD.vehHear = function(me, val)
+    local c = BD.vehNear(me, val % 9, 3500)
+    if not c then return end
+    val = val // 9
+    local col = val % 10; val = val // 10
+    local h, f = val % 101, val // 101
+    local fc, hc = safe(function() return c.v.FuelComponent end, nil), safe(function() return c.v.VehicleHealthComponent end, nil)
+    if dnValid(fc) then pcall(function() fc.CurrentFuel = fc.MaxFuel * f / 100.0; fc.Empty = f == 0 end) end
+    if dnValid(hc) then pcall(function() hc.CurrentHealth = hc.MaxHealth * h / 100.0 end) end
+    if c.hp ~= h then
+        c.hp = h
+        pcall(function() c.v:VehicleEngineFX(true) end)   -- smoke and fire go by the health
+    end
+    if BD.vh.mine and dnValid(BD.vh.mine) and BD.vh.mine:GetAddress() == c.v:GetAddress() then
+        pcall(function() fc:UpdateUIFuel() end); pcall(function() hc:UpdateUIHealth() end)
+    end
+    local old = safe(function() return c.v.VehicleColor end, nil)
+    if old and old ~= col then
+        local ok = pcall(function()
+            local cs = c.v.Colors
+            local function mat(i) local m = cs[i + 1]; return safe(function() return m:get() end, nil) or m end
+            local from, to = mat(old), mat(col)
+            if not dnValid(to) then return end
+            for i = 0, c.v.Mesh:GetNumMaterials() - 1 do
+                local m = c.v.Mesh:GetMaterial(i)
+                if dnValid(m) and dnValid(from) and m:GetAddress() == from:GetAddress() then c.v.Mesh:SetMaterial(i, to) end
+            end
+            c.v.VehicleColor = col
+        end)
+        log(("VH: painted %s like the host's (%d -> %d) -> %s"):format(className(c.v), old, col, tostring(ok)))
+    end
+end
+-- Joiner: another player in a vehicle isn't attached here, so they were drawn
+-- at the vehicle's origin, lying under it. Their replicated spot is exactly
+-- that origin, somewhere nobody can stand; seat them until it moves away.
+BD.vehRiders = function()
+    local now = os.clock()
+    if now - (BD.vh.plAt or -10) > 2 then BD.vh.plAt, BD.vh.pl = now, safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {} end
+    BD.vh.ride = BD.vh.ride or {}
+    for _, p in ipairs(BD.vh.pl) do
+        if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true) then
+            local a = p:GetAddress()
+            local r = BD.vh.ride[a]
+            local m = safe(function() return p.ReplicatedMovement.Location end, nil)
+            local function off(v)
+                local k = m and safe(function() return v:K2_GetActorLocation() end, nil)
+                if not k then return 1e9, 1e9 end
+                return math.sqrt((k.X - m.X) ^ 2 + (k.Y - m.Y) ^ 2), m.Z - k.Z
+            end
+            if r then
+                local flat, spd = 1e9, 0
+                if dnValid(r.v) then
+                    flat = off(r.v)
+                    local k = safe(function() return r.v:K2_GetActorLocation() end, nil)
+                    if k and r.at then spd = math.sqrt((k.X - r.x) ^ 2 + (k.Y - r.y) ^ 2) / math.max(0.05, now - r.at) end
+                    if k then r.x, r.y, r.at = k.X, k.Y, now end
+                end
+                -- a moving car runs ahead of the last update; the doors are ~150 away
+                r.out = flat > 90 + spd * 0.4 and r.out + 1 or 0
+                if r.out >= 2 then
+                    BD.vh.ride[a] = nil
+                    pcall(function() p:K2_DetachFromActor(1, 1, 1) end)
+                    pcall(function() p:SetActorEnableCollision(true) end)
+                    if m then pcall(function() p:K2_SetActorLocation({ X = m.X, Y = m.Y, Z = m.Z }, false, {}, true) end) end
+                end
+            else
+                local c = m and not dnValid(safe(function() return p:GetAttachParentActor() end, nil)) and BD.vehNear(p, nil, 400)
+                local flat, dz = 1e9, 0
+                if c then flat, dz = off(c.v) end
+                -- standing is 80 above the origin; our car can ride up on the body under it
+                if flat < 60 and dz < 40 and dz > -120 then
+                    local seat = safe(function() return c.v.PlayerLocation end, nil)
+                    local taken = false
+                    local mine = BD.vh.mine and dnValid(BD.vh.mine) and BD.vh.mine:GetAddress() == c.v:GetAddress()
+                    for _, o in pairs(BD.vh.ride) do if dnValid(o.v) and o.v:GetAddress() == c.v:GetAddress() then taken = true end end
+                    if dnValid(seat) and pcall(function() p:K2_AttachToComponent(seat, FName("None"), 2, 2, 1, false) end) then
+                        if taken then pcall(function() p:K2_SetActorRelativeLocation({ X = mine and -90 or 0, Y = -2 * seat.RelativeLocation.Y, Z = 0 }, false, {}, true) end) end
+                        pcall(function() p:SetActorEnableCollision(false) end)   -- their body pushed our car around
+                        BD.vh.ride[a] = { v = c.v, out = 0 }
+                        BD.vh.rideN = (BD.vh.rideN or 0) + 1
+                        if BD.vh.rideN <= 5 then log("VH: put another player in their seat in " .. className(c.v)) end
+                    end
+                end
+            end
+        end
+    end
+end
+-- Host: a way out of a vehicle that won't let go. The game refuses to let you
+-- out while both doors are blocked, and says nothing useful. Pressing F twice
+-- within 6 s in a car that stands still, and still sitting there a second later,
+-- lifts the car for a moment so its own way out finds room, and gives the keys back.
+BD.vehFKey = function()
+    if not dnIsHost() then return end
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if not dnValid(me) then return end
+    local function isIn() return safe(function() return me["InVehicle?"] end, false) == true end
+    local v = safe(function() return me:GetAttachParentActor() end, nil)
+    -- half out (off the seat, but the game still counts them as in it): the car they drive
+    if not (v and dnValid(v)) and isIn() then v = safe(function() return me.VehicleDrivingComponent.Vehicle end, nil) end
+    if not (v and dnValid(v) and className(v):find("^Vehicle_")) then BD.vh.fN = 0; return end
+    local now = os.clock()
+    BD.vh.fN = now - (BD.vh.fAt or -10) < 6 and (BD.vh.fN or 0) + 1 or 1
+    BD.vh.fAt = now
+    local n = BD.vh.fN
+    gameDelay(1000, function()
+        if BD.vh.fN ~= n or not dnValid(me) or not dnValid(v) or not (BD.vehHostIn(v) or isIn()) then return end
+        local mc = BD.vehMove(v)
+        local spd = math.abs(safe(function() return mc:GetForwardSpeed() end, 0) or 0)
+        local friends = 0
+        for _, s in pairs(BD.vh.seat) do if dnValid(s.v) and s.v:GetAddress() == v:GetAddress() then friends = friends + 1 end end
+        log(("VH: pressed F %d times and still in %s: speed %.0f fuel %s health %s throttle %s brake %s handbrake %s cursor %s keys ignored %s forced %s, friends inside %d"):format(n, className(v), spd,
+            tostring(safe(function() return v.FuelComponent.CurrentFuel end, "?")), tostring(safe(function() return v.VehicleHealthComponent.CurrentHealth end, "?")),
+            tostring(safe(function() return mc:GetThrottleInput() end, "?")), tostring(safe(function() return mc:GetBrakeInput() end, "?")), tostring(safe(function() return mc:GetHandbrakeInput() end, "?")),
+            tostring(safe(function() return pc.bShowMouseCursor end, "?")), tostring(safe(function() return pc:IsMoveInputIgnored() end, "?")), tostring(PK.forceI), friends))
+        if n < 2 or spd > 150 then return end
+        PK.forceI = nil
+        local l, r = v:K2_GetActorLocation(), v:K2_GetActorRotation()
+        for _, up in ipairs({ 0, 150, 300 }) do
+            if up > 0 then pcall(function() v:K2_SetActorLocationAndRotation({ X = l.X, Y = l.Y, Z = l.Z + up }, r, false, {}, true) end) end
+            -- Two halves, as F does it: the car lets go of the player, then the
+            -- player lets go of the car. Only one of them leaves the host sitting
+            -- there with dead keys, or standing outside with the keys on the car.
+            local ok, err = pcall(function()
+                if BD.vehHostIn(v) then me["InVehicle?"] = true; v:ExitVehicle({}) end
+                if not BD.vehHostIn(v) then me:VehicleInteraction(false, v) end
+            end)
+            if not ok then log("VH: the way out -> " .. tostring(err):sub(1, 150)) end
+            if not BD.vehHostIn(v) and not isIn() then break end
+        end
+        local out = not BD.vehHostIn(v) and not isIn()
+        pcall(function() v:K2_SetActorLocationAndRotation({ X = l.X, Y = l.Y, Z = l.Z + 5 }, r, false, {}, true) end)
+        pcall(function() pc:ResetIgnoreInputFlags() end)
+        if out then pcall(fixInput2); pcall(function() me:ResetVehicleCameraArmLength() end) end
+        BD.vh.fN = 0
+        log("VH: got the host out of a stuck vehicle -> " .. tostring(out))
+    end)
+end
 -- Talking to traders and quest givers as a joiner. Pressing F runs the NPC's
 -- OnExecuteInteract on the joiner's own copy, which starts the dialogue on
 -- the joiner's NarrativeComponent - but dialogues only start on the server,
@@ -5735,6 +6151,11 @@ do
                             local p = safe(function() return by:get() end, nil)
                             local e = dnValid(p) and PK.idx and PK.idx[p:GetAddress()]
                             PK.forceI = (not NPC.noForce) and e and e.i or nil
+                            -- the second callback never runs for a Blueprint function: left
+                            -- on, every "player 0" on the host meant the joiner from here on
+                            NPC.forceN = (NPC.forceN or 0) + 1
+                            local n = NPC.forceN
+                            if PK.forceI then gameDelay(400, function() if NPC.forceN == n then PK.forceI = nil end end) end
                             if e and NPC.trace then log("NPC: OnServerExecuteInteract by a joiner on " .. className(ctx:get())) end
                         end,
                         function() PK.forceI = nil end)
@@ -6160,6 +6581,60 @@ PK.giveTree = function(tt)
         log("PERK: set up the joiner's skill tree on the host")
     end
 end
+-- Pause menu > Suicide > "Respawn somewhere else?" as a joiner. The game asks
+-- the host (Svr_RequestRespawnSuicide), which makes a new body and gives it to
+-- player 0: the host lost their own character and gear to an empty body far
+-- away, and the joiner stayed dead. Hooks on Blueprint functions only run after
+-- the function (a second callback never runs), so put it right afterwards: the
+-- host gets their body back, the spare one goes, and the joiner dies the way
+-- they do in play, so the normal joiner respawn takes over.
+DN.suicide = function(c)
+    local pc = dnLocalPC()
+    local new = pc and safe(function() return pc.Pawn end, nil)
+    local old = DN.hostPawn
+    if dnValid(old) and pc and (not dnValid(new) or new:GetAddress() ~= old:GetAddress()) then
+        local ok = pcall(function() pc:Possess(old) end)
+        if ok and dnValid(new) and (safe(function() return new:GetGameTimeSinceCreation() end, 99) or 99) < 2 then
+            pcall(function() new:K2_DestroyActor() end)
+        end
+        log("DN: a joiner's suicide moved the host to a new body - put back " .. tostring(ok))
+    end
+    local p = safe(function() return c.Pawn end, nil)
+    if not dnValid(p) then return end
+    log("DN: a joiner used Suicide - they die and respawn by the host")
+    local key = p:GetAddress()
+    gameDelay(50, function()
+        if not dnValid(p) then return end
+        pcall(function() p.bCanBeDamaged = true end)
+        DN.bleedOut(key, DN.down[key] or { p = p })
+    end)
+    -- the host's respawn step looks for this
+    gameDelay(1500, function()
+        if dnValid(p) and p["PlayerDead?"] ~= true then p["PlayerDead?"] = true; log("DN: the kill didn't take, marked them dead") end
+    end)
+end
+DN.suicideHook = function()
+    if DN.suHooked then return true end
+    if not worldSettled() then return end
+    DN.suTries = (DN.suTries or 0) + 1
+    if DN.suTries > 60 then return true end
+    local C = "/Game/Blueprints/BP_PlayerController.BP_PlayerController_C"
+    if not dnValid(StaticFindObject(C)) then return end
+    DN.suHooked = pcall(RegisterHook, C .. ":Svr_RequestRespawnSuicide", function(ctx)
+        local c = safe(function() return ctx:get() end, nil)
+        if not dnIsHost() or not dnValid(c) or safe(function() return c:IsLocalController() end, true) then return end
+        local ok, err = pcall(DN.suicide, c)
+        if not ok then log("DN: suicide: " .. tostring(err):sub(1, 150)) end
+    end)
+    -- the host's own Suicide: this runs before the game makes the new body
+    pcall(RegisterHook, C .. ":Client_SUICIDE", function(ctx)
+        if not dnIsHost() or not dnCoop() then return end
+        if safe(function() return ctx:get():IsLocalController() end, false) then pcall(DN.keepJoiners, true) end
+    end)
+    if DN.suHooked then log("DN: suicide hook -> true") end
+    return DN.suHooked
+end
+gameLoop(1000, function() local ok, r = pcall(DN.suicideHook); return ok and r == true end)
 -- host: which GetPlayerController index each joiner's character answers to
 PK.refresh = function()
     PK.on = false
@@ -6275,7 +6750,12 @@ PK.hook = function()
         if k == BD.TH.K then pcall(BD.TH.gotValue, n - k * 1000000) end
         if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
         if k == PK.KXK then pcall(PK.gotLevelXP, me, (n - k * 1000000) / 100, "a kill") end
+        if k == BD.INF.K then pcall(BD.INF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == PK.HIDK then PK.hostId = math.floor(n - k * 1000000 + 0.5) end
+        if k == BD.VK then
+            local ok, err = pcall(BD.vehHear, me, math.floor(n - k * 1000000 + 0.5))
+            if not ok and not BD.vh.hearErr then BD.vh.hearErr = true; log("VH: " .. tostring(err):sub(1, 150)) end
+        end
         if k >= WS.K0 and k <= WS.K0 + 5 then pcall(WS.rx, k - WS.K0, n - k * 1000000) end
         local sk = PK.XP[k]
         local comp = sk and PK.compOf(safe(function() return me.Controller end, nil) or dnLocalPC(), "PassiveSkillsComponent_C")
@@ -6577,6 +7057,17 @@ BD.vehHook = function()
     local nk = 0
     pcall(function() StaticFindObject(P):ForEachFunction(function(fn)
         local nm = fn:GetFName():ToString()
+        -- the host's F, for BD.vehFKey. Not RegisterKeyBind: that hears F typed in
+        -- other windows too, and its callback runs on a second thread in this Lua
+        -- state - pressed as often as F is, it crashed the game.
+        if nm:find("^InpActEvt_IA_Interact_") then
+            pcall(RegisterHook, P .. ":" .. nm, function()
+                local now = os.clock()
+                if now - (BD.vh.fEv or -10) < 0.9 then return end   -- press and release both come here
+                BD.vh.fEv = now
+                pcall(BD.vehFKey)
+            end)
+        end
         for _, k in ipairs({ "MoveForward", "MoveBackwards", "MoveLeft", "MoveRight", "Jump" }) do
             if nm:find("^InpActEvt_IA_" .. k .. "_") then
                 if pcall(RegisterHook, P .. ":" .. nm, function() BD.vh.keys[k] = os.clock() end) then nk = nk + 1 end
@@ -6617,6 +7108,10 @@ BD.hook = function()
         gameLoop(20, function() pcall(BD.vehKeys) end)   -- 20 ms: a released key reaches the host sooner
         gameLoop(2000, function() pcall(BD.vehGhosts) end)
         gameLoop(300, function() if next(BD.vh.seat) then pcall(BD.vehSeats) end end)
+        gameLoop(250, function()
+            local ok, err = pcall(dnIsHost() and BD.vehTell or BD.vehRiders)
+            if not ok and not BD.vh.viewErr then BD.vh.viewErr = true; log("VH: " .. tostring(err):sub(1, 150)) end
+        end)
     end
     if not BD.pkHooked then
         BD.pkHooked = pcall(RegisterHook, BD_JIG .. "CLIENT_AddActorToContainerSUCCESS", function(ctx, actor)
@@ -6918,7 +7413,13 @@ end
 -- the host's own character on New Game (SetStartingItems does nothing for a
 -- joiner). With no clothes they have no pockets, so every pick-up is refused.
 -- Put the host's starting clothes straight into their clothing slots.
-PJ.KIT = { { 5, "Torso/DA_OrangeShirt.DA_OrangeShirt" }, { 7, "Legs/DA_BlackHeavyJeans.DA_BlackHeavyJeans" }, { 8, "Feet/DA_Boots1.DA_Boots1" } }
+PJ.KIT = { { 5, "Torso/DA_OrangeShirt.DA_OrangeShirt" }, { 7, "Legs/DA_BlackHeavyJeans.DA_BlackHeavyJeans" }, { 8, "Feet/DA_Boots1.DA_Boots1" },
+    { 15, "/Game/Inventory/Items/DataAssets/Weapons/Melee/1Handed/DA_Knife.DA_Knife" } }   -- the host starts with a knife too
+PJ.asset = function(path)
+    local o = safe(function() return StaticFindObject(path) end, nil)
+    if not dnValid(o) then pcall(function() LoadAsset(path) end); o = safe(function() return StaticFindObject(path) end, nil) end
+    return dnValid(o) and o or nil
+end
 PJ.giveKit = function(p)
     local jig = safe(function() return p.BP_JigMultiplayer end, nil)
     local _, nc = PJ.itemCount(p)
@@ -6927,7 +7428,7 @@ PJ.giveKit = function(p)
     for _, k in ipairs(PJ.KIT) do
         local items = safe(function() return jig.MainJigContainers[k[1]]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"] end, nil)
         local free = items and safe(function() return #items end, 1) == 0
-        local da = free and safe(function() return StaticFindObject("/Game/Inventory/Items/DataAssets/Equipment/Clothing/" .. k[2]) end, nil)
+        local da = free and PJ.asset(k[2]:sub(1, 1) == "/" and k[2] or "/Game/Inventory/Items/DataAssets/Equipment/Clothing/" .. k[2])
         if dnValid(da) and pcall(function() jig:Generate_AddNewItemToContainer(jig.MainContainersIDs[k[1]], da, 1, {}, {}) end) then got = got + 1 end
     end
     return got
@@ -7062,13 +7563,20 @@ PJ.hostTick = function()
                     if nc < 8 and now < st.kitAt + 20 then goto continue end   -- inventory not built yet
                     st.kitAt = nil
                     local got = PJ.giveKit(p)
-                    log(("PJ: gave %s the starting clothes: %d of %d (body %.0fs old, health %s)"):format(id, got, #PJ.KIT, now - bodies[a0], tostring(dnHealth(p))))
+                    log(("PJ: gave %s the starting clothes and knife: %d of %d (body %.0fs old, health %s)"):format(id, got, #PJ.KIT, now - bodies[a0], tostring(dnHealth(p))))
                     -- the clothes are in their slots now but not on the body: a save
                     -- and load runs the game's own equip, which puts them on
                     if got > 0 then
                         local ok = PJ.save(p, id)
                         if ok then pcall(PJ.load, p, id) end
                         st.lastSave = now
+                        -- the host starts with rags; the joiner's own vanish in that load
+                        gameDelay(15000, function()
+                            if not dnValid(p) or safe(function() return p["PlayerDead?"] end, true) then return end
+                            for _, it in ipairs(PJ.contents(p)) do if it.path:find("DA_Rags") then return end end
+                            local da = PJ.asset("/Game/Inventory/Items/DataAssets/Consumables/Medical/DA_Rags.DA_Rags")
+                            log(("PJ: gave %s the starting rags: %d"):format(id, da and PJ.giveBack(p, { { da = da, n = 2 } }) or 0))
+                        end)
                     end
                 elseif st.ready and not DN.isDown(p) and now - (st.lastSave or 0) >= 30 then
                     st.lastSave = now
@@ -7083,6 +7591,44 @@ PJ.hostTick = function()
         ::continue::
     end
     PJ.bodyAt = bodies
+end
+-- The host respawning (after dying, or pause menu > Suicide) deletes every
+-- player's body, joiners' too: they vanished, came back 8 s later kilometres
+-- away, and lost what they'd picked up since the last save. Can't be stopped,
+-- so note where each joiner stands and save them just before it, and the
+-- serving step puts them straight back (DN.back).
+DN.back = {}
+DN.keepJoiners = function(save)
+    local now = os.clock()
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        local c = dnValid(p) and safe(function() return p.Controller end, nil)
+        if dnValid(c) and not safe(function() return c:IsLocalController() end, true) and not safe(function() return p["PlayerDead?"] end, true) then
+            local l = safe(function() return p:K2_GetActorLocation() end, nil)
+            if l and math.abs(l.X) + math.abs(l.Y) > 1000 then
+                DN.back[c:GetAddress()] = { X = l.X, Y = l.Y, Z = l.Z, t = now, rot = safe(function() return p:K2_GetActorRotation() end, nil) }
+            end
+            if save and PJ.enabled and not DN.isDown(p) then
+                for id, st in pairs(PJ.st) do
+                    if st.pawn == p:GetAddress() and st.ready and not st.kitAt then
+                        st.lastSave = now
+                        log(("DN: saved %s before the host's respawn -> %s"):format(id, tostring((PJ.save(p, id)))))
+                    end
+                end
+            end
+        end
+    end
+end
+DN.keepTick = function()
+    if not dnCoop() then return end
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if pc and (not dnValid(me) or safe(function() return me["PlayerDead?"] end, false) == true) then
+        DN.keepN = (DN.keepN or 0) + 1
+        DN.keepJoiners(DN.keepN % 60 == 1)   -- places 4 times a second, saves every 15 s
+    else
+        DN.keepN = nil
+        for k, b in pairs(DN.back) do if os.clock() - b.t > 6 then DN.back[k] = nil end end
+    end
 end
 -- joiner: tell the host who we are (repeat until the name sticks)
 PJ.clientTick = function()
@@ -10255,6 +10801,24 @@ do
         end
         return A.lastSpot, A.lastRot or { Pitch = 0, Yaw = 0, Roll = 0 }
     end
+    -- Put a joiner by the host: beside or in front of them as the host's camera
+    -- sees it, never between the camera and the host (their head filled the
+    -- host's screen), and not behind a wall.
+    A.putByHost = function(p, hl, rot)
+        local pc = dnLocalPC()
+        local cam = safe(function() return pc.PlayerCameraManager:GetCameraLocation() end, nil)
+        local yaw = math.rad(safe(function() return pc.PlayerCameraManager:GetCameraRotation().Yaw end, nil) or rot.Yaw)
+        local fx, fy = math.cos(yaw), math.sin(yaw)
+        for i, o in ipairs({ { 150, 110 }, { 150, -110 }, { 40, 160 }, { 40, -160 }, { 90, 90 }, { 90, -90 }, { 200, 0 } }) do
+            local d = { X = hl.X + fx * o[1] - fy * o[2], Y = hl.Y + fy * o[1] + fx * o[2], Z = hl.Z + 20.0 }
+            if safe(function() return p:K2_TeleportTo(d, rot) end, false) then
+                local l = safe(function() return p:K2_GetActorLocation() end, nil)
+                local far = l and cam and math.sqrt((l.X - cam.X) ^ 2 + (l.Y - cam.Y) ^ 2) or 0
+                if far > 200 and safe(function() return pc:LineOfSightTo(p, { X = 0, Y = 0, Z = 0 }, false) end, false) then return true, i, far end
+            end
+        end
+        return safe(function() return p:K2_TeleportTo({ X = hl.X + 250.0, Y = hl.Y + 150.0, Z = hl.Z + 50.0 }, rot) end, false), 0, 0
+    end
     -- ---------------------------------------------------------------- host
     -- The game changes maps itself with a plain OpenLevel (the Tutorial button,
     -- leaving the tutorial for the main menu). That drops the listen server and
@@ -10448,7 +11012,9 @@ do
                 if key and not (p and p:IsValid()) then
                     A.seen[key] = (A.seen[key] or 0) + 1
                     local n = A.seen[key]
-                    if n >= 8 and n % 5 == 3 and n <= 60 then
+                    local back = DN.back[key] and n >= 1 and n <= 4   -- the host's respawn took their body
+                    if back and A.handled then A.handled[key] = nil end
+                    if back or (n >= 8 and n % 5 == 3 and n <= 60) then
                         local ok, err = pcall(function() c:ServerRestartPlayer() end)
                         local p2 = safe(function() return c.Pawn end, nil)
                         if not (p2 and safe(function() return p2:IsValid() end, false)) and gm and safe(function() return gm:IsValid() end, false) then
@@ -10478,10 +11044,14 @@ do
                     -- (only to a sane spot: if the host is dead/respawning its body
                     -- can sit at the origin, and a joiner sent there falls forever)
                     local hl, rot = A.hostSpot()
-                    if hl then
-                        local dest = { X = hl.X + 250.0, Y = hl.Y + 150.0, Z = hl.Z + 50.0 }
-                        local ok = safe(function() return p:K2_TeleportTo(dest, rot) end, false)
-                        alog(("moved joiner next to host -> %s"):format(tostring(ok)))
+                    local b = DN.back[key]
+                    DN.back[key] = nil
+                    if b then
+                        local ok = safe(function() return p:K2_TeleportTo({ X = b.X, Y = b.Y, Z = b.Z + 20.0 }, b.rot or rot) end, false)
+                        alog(("the host's respawn took the joiner's body - put them back where they stood -> %s"):format(tostring(ok)))
+                    elseif hl then
+                        local ok, spot, far = A.putByHost(p, hl, rot)
+                        alog(("moved joiner next to host -> %s (spot %d, %.0f from the camera)"):format(tostring(ok), spot, far))
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
