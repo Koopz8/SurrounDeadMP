@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.20-beta"
+local SDMP_VERSION = "0.1.21-beta"
 
 local UEHelpers = require("UEHelpers")
 -- GetPlayerController searches every object in the game, and GetWorld goes
@@ -6305,10 +6305,18 @@ do
         local comp = dnValid(pc) and safe(function() return pc.NarrativeComponent end, nil)
         local d = zaHas(best, "Dialogue") and safe(function() return best.Dialogue end, nil)
         if not (dnValid(comp) and dnValid(d)) then log("NPC: no dialogue or no NarrativeComponent for the joiner"); return end
-        if safe(function() return comp:IsInDialogue() end, false) then return end
+        -- A shop visit ends the dialogue on the joiner's side only; here it went on
+        -- for good, and no trader answered that joiner until they rejoined. A joiner
+        -- only asks when they're in none, so an old one here is a leftover: a new
+        -- one takes its place (TryExitDialogue refuses). Just started = asked twice.
+        local old = safe(function() return comp:IsInDialogue() end, false)
+        NPC.began = NPC.began or {}
+        local k, now = comp:GetAddress(), os.clock()
+        if old and now - (NPC.began[k] or -10) < 2 then return end
+        NPC.began[k] = now
         local ok, r = pcall(function() return comp:BeginDialogue(d, {}) end)
         NPC.got = NPC.got + 1
-        log(("NPC: started a joiner's dialogue with %s -> %s %s"):format(className(best), tostring(ok), tostring(r)))
+        log(("NPC: started a joiner's dialogue with %s -> %s %s%s"):format(className(best), tostring(ok), tostring(r), old and " (over a leftover one)" or ""))
     end
 end
 BD.vehKeys = function()

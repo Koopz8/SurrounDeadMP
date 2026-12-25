@@ -1648,3 +1648,22 @@ joiner disappears while the host is dead. Tested with 40 ms each way + 5 ms jitt
   again (3 more runs, and 7 of 7 with a pistol). The pick test logs what it sees.
 - One command file for both games: wait 1 s between two scripted commands.
 - Released 2026-12-25 as 0.1.20-beta on Nexus (0.1.19 archived) and in #surroundead-releases with the ping, on Mason's go.
+
+## 0.1.21 work: ShariDC's report (2026-12-25)
+
+Joiner sees no rain; using a trader takes the host's mouse look away, once
+right on joining. Said to be 0.1.20, but both logs say 0.1.19-beta: **check the
+"loaded" line first.**
+
+- **Host's mouse:** the `PK.forceI` leftover fixed in 0.1.20. Set
+  `PK.forceI = 1` on the host: mouse look is dead, W and the inventory work.
+  It stays until the host restarts, so a rejoin locks it again. The brothers'
+  host log has no trader use, so this doesn't explain theirs.
+- **Rain:** the game's own random weather (`Random Weather Manager`) reaches the
+  joiner on 0.1.20 too, checked by letting its timer run out with rain next.
+- **New, fixed:** a shop visit ends the dialogue on the joiner's side only. The
+  host's copy went on (`TryExitDialogue` returns false there), and `NPC.rx`
+  ignored the joiner until they rejoined. `BeginDialogue` over the old one works.
+  10 conversations with real keys at 40 ms each way, 9 of them over a leftover.
+- Testing traders: aim from the camera, wait for the choices to show (greetings
+  differ in length), and the shop's items need ~3 s to load.
