@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.19-beta"
+local SDMP_VERSION = "0.1.20-beta"
 
 local UEHelpers = require("UEHelpers")
 -- GetPlayerController searches every object in the game, and GetWorld goes
@@ -2603,11 +2603,23 @@ end
 -- joiner: a body that fell through the ground anyway goes back where it died
 ZA.bodyWatch = function(z, key)
     local b = ZA.bodyAt and ZA.bodyAt[key]
-    if not b or b.n >= 4 then return end
+    if not b or b.n >= 4 or b.still then return end
     local m = z.Mesh
     local l = m:K2_GetComponentLocation()
-    if l.Z > b.Z - 250 then return end
+    if l.Z > b.Z - 250 then
+        -- A dog's body never comes to rest here: it crept metres away from where
+        -- the host has it. Once it has fallen, keep the pose and stop its physics.
+        b.t = b.t or os.clock()
+        if os.clock() - b.t > 3 and className(z):find("Dog") then
+            b.still = true
+            m.bNoSkeletonUpdate = true
+            m:SetAllBodiesSimulatePhysics(false)
+            m:SetSimulatePhysics(false)
+        end
+        return
+    end
     b.n = b.n + 1
+    b.t = os.clock()
     if b.n == 4 then   -- it won't stay up: lay it down without physics
         m:SetAllBodiesSimulatePhysics(false)
         m:SetSimulatePhysics(false)
@@ -4912,11 +4924,19 @@ BD.picks = 0
 --   it, so theirs was never made and M did nothing.
 -- After a respawn the dead body's inventory window is still in memory, with its
 -- items. True for an item widget in one of those, not in the current window.
+-- A dropped item's widget stays in memory too, taken out of the window.
 BD.oldSlot = function(me, w)
+    if not dnValid(safe(function() return w:GetParent() end, nil)) then return true end
     local inv = safe(function() return me.BP_JigMultiplayer.InventoryWidgetRef end, nil)
     local cur = dnValid(inv) and safe(function() return inv:GetFullName() end, ""):match("BP_Inventory_C_%d+")
-    local its = safe(function() return w.ContainerMother:GetFullName() end, ""):match("BP_Inventory_C_%d+")
-    return cur and its and cur ~= its or false
+    local full = safe(function() return w.ContainerMother:GetFullName() end, "")
+    local its = full:match("BP_Inventory_C_%d+")
+    if cur and its then return cur ~= its end
+    -- the hotbar is on the HUD, and the last body's HUD stays in memory as well
+    local hud = safe(function() return me.InGameUI end, nil)
+    hud = dnValid(hud) and safe(function() return hud:GetFName():ToString() end, nil)
+    its = full:match("BP_Ingame_C_%d+")
+    return hud and its and hud ~= its or false
 end
 BD.slotDur = function(w)
     local d, m = {}, {}
@@ -9421,8 +9441,13 @@ do
         local function argStr(v)
             local o = safe(function() return v:get() end, v)
             if type(o) == "userdata" then
-                local n = safe(function() return o:GetFName():ToString() end, nil)
-                if n then return n end
+                -- a stacked item is already gone: asking it for its name crashes the game
+                local ty = safe(function() return o:type() end, "")
+                if ty ~= "UScriptStruct" then
+                    if not dnValid(o) then return "gone" end
+                    local n = safe(function() return o:GetFName():ToString() end, nil)
+                    if n then return n end
+                end
                 local tn = safe(function() return o.TagName:ToString() end, nil)
                 if tn then return tn end
             end
@@ -10197,6 +10222,12 @@ do
         local pid = PJ.idOf(cp)
         local loaded = A.settled(cp, pid)
         if z.ph == "wait" and z.t >= 12 and (loaded or z.t >= 60) then
+            -- open ground: at some save spots the car was boxed in
+            z.rot = { Pitch = 0, Yaw = 90, Roll = 0 }
+            pcall(function() cp:K2_TeleportTo({ X = 92727, Y = 241197, Z = 1700 }, z.rot) end)
+            pcall(function() local m = myPawn(); m.bCanBeDamaged = false; m:K2_TeleportTo({ X = 93100, Y = 240800, Z = 1700 }, z.rot) end)
+            z.ph, z.tp = "moved", z.t
+        elseif z.ph == "moved" and z.t == z.tp + 8 then
             local cl = cp:K2_GetActorLocation()
             local best, bd = nil, 1e18
             for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
@@ -10210,7 +10241,7 @@ do
             local r = cp:GetActorRightVector()
             local side = A.vhSide or -1   -- left: the right side of the current save spot is blocked
             local spot = { X = cl.X + r.X * 400 * side, Y = cl.Y + r.Y * 400 * side, Z = cl.Z + 100 }
-            pcall(function() best:K2_TeleportTo(spot, cp:K2_GetActorRotation()) end)
+            pcall(function() best:K2_TeleportTo(spot, z.rot or cp:K2_GetActorRotation()) end)
             z.v = best
             alog(("VT: parked %s (was %.0f away) beside the joiner"):format(className(best), math.sqrt(bd)))
             z.ph, z.tp = "parked", z.t
@@ -10341,8 +10372,14 @@ do
             gameDelay(8000, function()
                 local l = safe(function() return v:K2_GetActorLocation() end, at)
                 alog(("VT(client): car moved %.0f on my screen - getting out"):format(math.sqrt((l.X - at.X)^2 + (l.Y - at.Y)^2)))
-                local ok3, e3 = pcall(function() v:ExitVehicle({}) end)
-                alog("VT(client): ExitVehicle -> " .. tostring(ok3) .. " " .. tostring(e3 or ""):sub(1, 100))
+                -- the game refuses while the car rolls: try again, like a player would
+                for k = 0, 5 do
+                    gameDelay(10 + k * 2500, function()
+                        if k > 0 and not BD.vh.mine then return end
+                        local ok3, e3 = pcall(function() v:ExitVehicle({}) end)
+                        alog("VT(client): ExitVehicle -> " .. tostring(ok3) .. " " .. tostring(e3 or ""):sub(1, 100))
+                    end)
+                end
             end)
         end)
     end
@@ -10443,7 +10480,13 @@ do
         if z.t == 3 then
             pcall(A.pkHooks)
         end
-        if z.ph == "wait" and z.t >= 8 and z.t >= (z.giveUntil or 0) then
+        local function pieces(p)
+            local n = 0
+            for _, it in ipairs(PJ.contents(p) or {}) do n = n + (tonumber(it.n) or 1) end
+            return n
+        end
+        if z.ph == "wait" and A.settled(cp, PJ.idOf(cp)) then z.setT = z.setT or z.t end
+        if z.ph == "wait" and z.t >= 8 and z.t >= (z.giveUntil or 0) and (z.t >= 45 or (z.setT and z.t >= z.setT + 5)) then
             -- the joiner's saved inventory arrives ~8-15 s after its body
             if PJ.itemCount(cp) > 3 or z.t >= 45 then
                 local u = A.pkUidOf(cp)
@@ -10475,7 +10518,8 @@ do
             z.before2 = A.groundPickups()
             local ex = A.pkNames(cp)
             if z.dropName then ex[z.dropName] = true end
-            local u = A.pkUidOf(hp, ex) or A.pkUidOf(hp)
+            -- a joiner who has it all already: rags stack, a second knife needs free pockets
+            local u = A.pkUidOf(hp, ex) or A.pkUidOf(hp, { DA_Knife = true }) or A.pkUidOf(hp)
             if u then
                 local jig = hp.BP_JigMultiplayer
                 alog(("PICK: host drops %s next to the joiner -> %s"):format(u.name, tostring(pcall(function() jig:SERVER_RequestDropItem(u.g, 1, jig) end))))
@@ -10483,14 +10527,14 @@ do
             z.ph, z.tp = "hostgift", z.t
         elseif z.ph == "hostgift" and z.t == z.tp + 4 then
             z.dk = A.pkNew(cp:K2_GetActorLocation(), z.before2)
-            z.d1 = PJ.itemCount(cp)
+            z.d1 = pieces(cp)
             if not z.dk then alog("PICK: the host's drop didn't land either"); z.ph = "end"; z.tp = z.t; return end
             local l = z.dk:K2_GetActorLocation()
             alog("PICK: item for the joiner: " .. className(z.dk) .. " " .. A.pkState(z.dk))
             fwrite("sdmp_phase.txt", ("pick1:%.0f,%.0f,%.0f"):format(l.X, l.Y, l.Z))
             z.ph, z.tp = "picking", z.t
         elseif z.ph == "picking" and z.t == z.tp + 8 then
-            local n = PJ.itemCount(cp)
+            local n = pieces(cp)
             local dl = dnValid(z.dk) and safe(function() return z.dk:K2_GetActorLocation() end, nil)
             local cl0 = cp:K2_GetActorLocation()
             -- a picked-up weapon is worn on the body, so it stays visible but attached
@@ -10542,12 +10586,35 @@ do
             pcall(A.pkHooks)
             local ga, gb, gc, gd = ph:match("drop:(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)")
             local jig = me.BP_JigMultiplayer
-            local ok, err = pcall(function() jig:SERVER_RequestDropItem({ A = tonumber(ga), B = tonumber(gb), C = tonumber(gc), D = tonumber(gd) }, 1, jig) end)
+            -- the way the menu's Drop does it; the bare server request leaves a ghost in the slot
+            local want = PJ.gkey({ A = tonumber(ga), B = tonumber(gb), C = tonumber(gc), D = tonumber(gd) })
+            local ok, err = false, "item not on my screen"
+            for _, w in ipairs(FindAllOf("JSI_Slot_C") or {}) do
+                local da = dnValid(w) and safe(function() return w.JigDataAsset end, nil)
+                local cm = dnValid(da) and safe(function() return w.ContainerMother end, nil)
+                -- not the hotbar's copy: dropping that one does nothing
+                if not ok and dnValid(cm) and not cm:GetFullName():find("BP_Ingame_C") and (tonumber(w.ItemCount) or 0) > 0 and not BD.oldSlot(me, w) then
+                    local o = {}
+                    w:GetUniqueID(o)
+                    if PJ.gkey(bdGuid(o)) == want then ok, err = pcall(function() jig:ItemDropRequest_Event_0(w, 1, cm) end) end
+                end
+            end
             alog(("PICK(client): drop request -> %s %s"):format(tostring(ok), tostring(err or ""):sub(1, 100)))
         elseif ph:find("^pick1:") and not A.pc1 then
-            A.pc1 = true
             local target = at(ph)
-            local pk, d = nearestActor(A.groundPickups("client"), target)
+            local loose = A.groundPickups("client")
+            local pk, d = nearestActor(loose, target)
+            A.pcTry = (A.pcTry or 0) + 1
+            if (not pk or d > 100) and A.pcTry < 6 then   -- not here yet: say what is, and look again
+                local t = {}
+                for _, a in ipairs(loose) do
+                    local l = a:K2_GetActorLocation()
+                    t[#t + 1] = ("%s at %.0f,%.0f,%.0f"):format(className(a), l.X, l.Y, l.Z)
+                end
+                alog(("PICK(client): try %d, nothing at the host's spot %.0f,%.0f yet; I see %s"):format(A.pcTry, target.X, target.Y, table.concat(t, " | ")))
+                return
+            end
+            A.pc1 = true
             if not pk or d > 300 then
                 alog(("PICK(client): the dropped item isn't on my screen (nearest %.0f away)"):format(d or -1)); return
             end
@@ -10555,10 +10622,14 @@ do
                 className(pk), d, tostring(safe(function() return pk:GetLocalRole() end, "?"))))
             local ok, err = pcall(function() pk:OnExecuteInteract(me, tag) end)
             alog(("PICK(client): OnExecuteInteract -> %s %s"):format(tostring(ok), tostring(err or ""):sub(1, 100)))
+            local function moved()   -- a stacked item is parked at the map's origin instead of hidden
+                local l = safe(function() return pk:K2_GetActorLocation() end, nil)
+                return l and (l.X - target.X)^2 + (l.Y - target.Y)^2 > 5000^2 or false
+            end
             gameDelay(1500, function() alog("PICK(client): +1s item: " .. A.pkState(pk)) end)
             gameDelay(6000, function()
                 alog("PICK(client): +6s item: " .. A.pkState(pk))
-                local still = dnValid(pk) and not safe(function() return pk.bHidden end, true)
+                local still = dnValid(pk) and not moved() and not safe(function() return pk.bHidden end, true)
                     and not dnValid(safe(function() return pk:GetAttachParentActor() end, nil))   -- a worn weapon stays visible
                 alog(("PICK RESULT(client) the item is gone from my screen after picking it up -> %s"):format(still and "FAIL" or "PASS"))
             end)

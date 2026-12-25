@@ -1585,3 +1585,65 @@ tested with two games and 40 ms each way + 5 ms jitter (`relay.py`).
   the container from a test timer, most likely). Door and loot now wait for the
   joiner (`sdmp_cdone.txt`); both then passed twice in a row.
 - Released 2026-12-25 as 0.1.19-beta on Nexus (0.1.18 archived) and in #surroundead-releases with the ping, on Mason's go.
+
+## 0.1.20 work: the second round of 0.1.19 reports (2026-12-25)
+
+didianak: joiner can't damage infestations, host stuck in the 4x4, bodies
+vanish. Two brothers (new save): no knife for the joiner, weather differs, host
+stuck in the 4x4, host's controls glitch or invert and the screen is blocked,
+joiner disappears while the host is dead. Tested with 40 ms each way + 5 ms jitter.
+
+- **Loader facts.** A hook on a Blueprint function runs only after it; a second
+  (post) callback never runs. That left `PK.forceI` on after a joiner used a
+  shop (now cleared after 400 ms; shop tested, opens only for the joiner).
+  **Never use `RegisterKeyBind` for a key pressed in play:** it hears the key in
+  other windows too, and its callback runs Lua on a second thread. On F it
+  crashed the joiner's game. Hook the game's `InpActEvt_IA_...` instead.
+- **Infestations** (`BD.INF`): the joiner's hits go to the host, once each. Not
+  tested: random infestations, fire, molotov.
+- **Bodies:** fell through the ground on the joiner's side only.
+  `ZA.fall`/`ZA.bodyWatch` put them back. A dog's body never came to rest; its
+  pose and physics are frozen 3 s after death. `ZA.ownSweep` removes zombies
+  and bosses only the joiner has.
+- **Respawns:** the host's Suicide and "Respawn - Random" delete every player
+  body. `DN.keepJoiners` notes where joiners stand and saves them; they are back
+  there in ~3 s, items after ~10 s. "Respawn - Spawn Point" did nothing in the
+  test. A joiner's Suicide used to respawn the host; now only the joiner.
+  The joiner's level shows again on the HUD (`RS: level on the HUD again`).
+- **New game:** the joiner gets the host's knife (slot 15) and rags. They appear
+  beside or in front of the host (`A.putByHost`); the old fixed spot could be
+  right in front of the host's camera, a likely but unproven cause of the
+  "blocked screen".
+- **Weather:** a joiner's sky starts before the host's weather actor arrives and
+  never looks again. `CS.joinWeather` sets `Ultra Dynamic Weather` and runs
+  `Start Up UDW If it Exists`. Checked with a storm and snow. The weather
+  actor's own values matched all along; compare the sky's clouds and fog.
+- **Host stuck in the 4x4: trigger not found.** Not reproduced with: a new save,
+  host or friend first, friend in and out, friend mashing F or holding keys,
+  storage, push, blocked doors, empty tank, the forceI bug left on. Calling
+  `VehicleInteraction(false, car)` alone gives the exact symptoms: seated, W and
+  F dead. Getting out is two calls: `car:ExitVehicle` then
+  `player:VehicleInteraction(false, car)`. `BD.vehFKey`: F twice within 6 s in a
+  car that stands still gets the host out, and each failed F logs
+  `VH: pressed F n times and still in ...`. **Ask for that line in the next report.**
+- **Joiner's view of cars** (`BD.vehTell`/`vehHear`, k = 99): each game rolled
+  its own fuel, damage and paint. `BD.vehRiders` seats other players, who were
+  drawn lying under the car. A third player in the car wasn't tested.
+- **Not explained:** the host's inverted controls. One of the brothers also runs
+  the mods Companions and SWHub; worth a try without them.
+- Testing New Game: `EmsUser.ini` and the joiner's save change; copy them first.
+- **Item widgets outlive the item:** a dropped item's `JSI_Slot_C` has no parent
+  any more, and the dead body's HUD (`BP_Ingame_C`) keeps its hotbar.
+  `BD.oldSlot` skips both; it also decides which weapon condition is used.
+  A bare `SERVER_RequestDropItem` leaves a ghost in the slot and the hotbar's
+  copy can't be dropped: use `ItemDropRequest_Event_0(slot, n, container)`.
+- **Stacking a pick-up** onto rags the joiner has: works (real F key).
+  `CLIENT_AddStackActorResponse` comes with an item that no longer exists, and
+  `GetFName` on it crashed the game in the test's own logger. Check `dnValid` first.
+- **Suite, 2026-12-25:** two full runs, 13 of 15 each, no crash in either. The
+  failures (pick, vehicle, downed) were in the tests, except the leftovers above.
+  All three pass since; no full run after the last `BD.oldSlot` change. Vehicle
+  drives on open ground now, and pick hands over something that fits. Once the
+  joiner didn't see a knife the host dropped right after a teleport; not seen
+  again (3 more runs, and 7 of 7 with a pistol). The pick test logs what it sees.
+- One command file for both games: wait 1 s between two scripted commands.
