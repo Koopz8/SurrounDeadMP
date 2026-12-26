@@ -5168,29 +5168,32 @@ end
 -- JigTryAddItemSomewhere (Rip Clothing: the cloth). On a joiner that only
 -- happens on their screen: the host never hears of the item, so it can't be
 -- moved, used or saved. Take it off the joiner's screen again and have the
--- host add it, which then shows up on both sides.
+-- host add it, which then shows up on both sides. If the joiner already had a
+-- stack of it, nothing new appears here: only the slots made during the call
+-- (BD.born, by when they were made) go. Taking off "a slot with enough of it"
+-- took the joiner's real stack, which the host still had.
 BD.ADD = 0x53444144
-BD.addedHere = function(jig, da, n)
+BD.born = {}
+BD.addedHere = function(jig, da, n, t)
     local me = safe(function() return dnLocalPC().Pawn end, nil)
     if dnIsHost() or not (dnValid(me) and dnValid(jig) and dnValid(da)) then return end
     if safe(function() return me.BP_JigMultiplayer:GetAddress() end, 0) ~= jig:GetAddress() then return end
-    local want, slot = da:GetAddress(), nil
+    local want, off, err = da:GetAddress(), 0, ""
     for _, w in ipairs(safe(function() return FindAllOf("JSI_Slot_C") end, nil) or {}) do
-        if dnValid(w) and (tonumber(w.ItemCount) or 0) >= n and safe(function() return w.JigDataAsset:GetAddress() end, 0) == want
+        local b = dnValid(w) and BD.born[w:GetAddress()]
+        if b and b <= t and t - b < 0.15 and safe(function() return w.JigDataAsset:GetAddress() end, 0) == want
            and dnValid(safe(function() return w.ContainerMother end, nil)) and not BD.oldSlot(me, w)
-           and safe(function() return w.ContainerMother:GetFName():ToString() end, "") ~= "MainContainer" then slot = w end
-    end
-    local ok, err = true, ""
-    if slot then
-        local all = (tonumber(slot.ItemCount) or 0) <= n
-        ok, err = pcall(function()
-            slot:RemoveCount(n, true, true, {}, {})
-            if all then slot:RemoveFromJSIParent({}) end
-        end)
+           and safe(function() return w.ContainerMother:GetFName():ToString() end, "") ~= "MainContainer" then
+            local ok, e = pcall(function()
+                w:RemoveCount(math.max(1, tonumber(w.ItemCount) or 1), true, true, {}, {})
+                w:RemoveFromJSIParent({})
+            end)
+            if ok then off = off + 1 else err = tostring(e) end
+        end
     end
     local sent = bdForward(me, me.BP_JigMultiplayer, { A = BD.ADD, B = bdHash(bdPath(da)), C = n, D = 0 })
-    log(("PJ: got %s x%d in my own game only - asked the host for it -> %s (off my screen: %s %s)"):format(
-        bdPath(da):match("([%w_]+)$") or "?", n, tostring(sent), slot and tostring(ok) or "not found", tostring(err or ""):sub(1, 100)))
+    log(("PJ: got %s x%d in my own game only - asked the host for it -> %s (%d slot(s) off my screen %s)"):format(
+        bdPath(da):match("([%w_]+)$") or "?", n, tostring(sent), off, err:sub(1, 100)))
 end
 BD.addRx = function(who, u)
     local da, n = BD.daByHash(u.B), math.max(1, math.min(100, u.C))
@@ -5436,12 +5439,19 @@ BD.gearTick = function()
         BD.addHooked = true
         local ok, err = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count)
             local j, d = safe(function() return comp:get() end, nil), safe(function() return item:get() end, nil)
-            local n = tonumber(safe(function() return count:get() end, 1)) or 1
+            local n, t = tonumber(safe(function() return count:get() end, 1)) or 1, os.clock()
             gameDelay(100, function()
-                local good, e = pcall(BD.addedHere, j, d, math.max(1, n))
+                local good, e = pcall(BD.addedHere, j, d, math.max(1, n), t)
                 if not good then log("PJ: " .. tostring(e):sub(1, 200)) end
             end)
         end)
+        local okn = pcall(NotifyOnNewObject, "/Game/JigSInventory/Jigsaw/Widgets/JSI_Slot.JSI_Slot_C", function(o)
+            local now = os.clock()
+            BD.bornN = (BD.bornN or 0) + 1
+            if BD.bornN % 500 == 0 then for a, b in pairs(BD.born) do if now - b > 5 then BD.born[a] = nil end end end
+            BD.born[o:GetAddress()] = now
+        end)
+        ok = ok and okn
         log("PJ: own-inventory hook -> " .. tostring(ok) .. " " .. tostring(err or ""):sub(1, 100))
     end
     local pc = dnLocalPC()
