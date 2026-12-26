@@ -5968,8 +5968,9 @@ BD.PF.apply = function()
         end
     end
     for k in pairs(want) do
-        local p = BD.PF.find(k)
-        if p then kept = kept + 1
+        local p = k < 1000 and BD.PF.find(k)
+        if k >= 1000 then   -- an explored place, for placeTick
+        elseif p then kept = kept + 1
         else
             local ok, e
             if here[k] and k >= 500 then ok, e = pcall(function() here[k]:SpawnRandomEvent(); return "made" end)
@@ -5977,10 +5978,119 @@ BD.PF.apply = function()
             if ok and e == "made" then made = made + 1 else fail[#fail + 1] = k .. " " .. tostring(e):sub(1, 60) end
         end
     end
-    local function tidy() local n = 0; for k in pairs(want) do local p = BD.PF.find(k); if p then n = n + BD.PF.clean(p) end end; return n end
+    local function tidy() local n = 0; for k in pairs(want) do local p = k < 1000 and BD.PF.find(k); if p then n = n + BD.PF.clean(p) end end; return n end
     gameDelay(2500, function() local n = tidy(); if n > 0 then log(("PF: %d of my own copies of the host's camp things removed"):format(n)) end end)
     if gone + made + #fail > 0 then log(("PF: camps like the host's: %d made, %d removed, %d were right%s"):format(made, gone, kept, #fail > 0 and ", failed: " .. table.concat(fail, "; ") or "")) end
 end
+-- Joiner: the map's towns, farms and so on. Only the host's game puts them on
+-- the map (190 there, none here); the places themselves can do it here too, a
+-- few seconds after they are asked. A new body has a new, empty map. The game
+-- only shows explored ones: those the host explored (sent with the camps, 1000 +
+-- number) are shown here too, and this player can still discover them.
+BD.PF.placeTick = function()
+    if dnIsHost() then return end
+    local pc = dnLocalPC()
+    local me = dnValid(pc) and safe(function() return pc.Pawn end, nil)
+    local mm = dnValid(me) and safe(function() return me.MinimapSystemComponent end, nil)
+    local mw = dnValid(mm) and safe(function() return mm.MapWidget end, nil)
+    if not dnValid(mw) then return end
+    if BD.PF.mapA ~= mw:GetAddress() then BD.PF.mapA, BD.PF.drawn, BD.PF.shown = mw:GetAddress(), {}, {} end
+    local want, n, total, shown, left = BD.PF.want or {}, 0, 0, 0, false
+    for _, a in ipairs(safe(function() return FindAllOf("BP_POIManager_C") end, nil) or {}) do
+        local i = BD.here(a) and tonumber(a:GetFName():ToString():match("_C_(%d+)$") or "")
+        if i then
+            total = total + 1
+            local w = a.Marker
+            if not BD.PF.drawn[i] then
+                if n >= 12 then left = true; break end
+                n = n + 1
+                if dnValid(w) then pcall(function() w:RemoveFromParent() end) end
+                BD.PF.drawn[i] = dnValid(w) and w:GetAddress() or 1
+                pcall(function() a:RespawnMarker() end)
+            elseif want[1000 + i] and not BD.PF.shown[i] and dnValid(w) and w:GetAddress() ~= BD.PF.drawn[i] then
+                BD.PF.shown[i] = true
+                shown = shown + 1
+                pcall(function() w["Explored?"] = true; w:SetVisibility(4) end)
+            end
+        end
+    end
+    if n > 0 and not left then log(("PF: %d places put on my map"):format(total)) end
+    if shown > 0 then log(("PF: %d places the host explored shown on my map"):format(shown)) end
+end
+gameLoop(500, function() if worldSettled() then pcall(BD.PF.placeTick) end end)
+-- Air drops. The plane and the crates come from the host, but each game lets its
+-- own copy of a crate fall and roll, so they end up metres apart. The host tells
+-- where a crate lies once it's still. One message per number: the crate (from
+-- where it was dropped, the same on both) and which number, the value itself in
+-- the fraction. The joiner's own event timers would send planes and start
+-- events only the joiner has, so those are stopped.
+BD.AD = { K = 86, last = {}, rx = {}, n = 0 }
+BD.AD.id = function(a) local l = a:K2_GetActorLocation(); return math.floor(math.abs(l.X) / 10 + 0.5) % 300 * 100 + math.floor(math.abs(l.Y) / 10 + 0.5) % 100 end
+BD.AD.tick = function()
+    local host = dnIsHost()
+    BD.AD.n = BD.AD.n + 1
+    if not host and BD.AD.n % 5 == 1 then
+        local em = (safe(function() return FindAllOf("BP_EventManager_C") end, nil) or {})[1]
+        if dnValid(em) and em:GetAddress() ~= BD.AD.em then
+            BD.AD.em = em:GetAddress()
+            local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+            local n = 0
+            for _, f in ipairs({ "SpawnAirdrop", "AirdropSpawn", "SpawnRandomEvent", "DynamicRandomEventSpawn" }) do if pcall(function() ksl:K2_ClearTimer(em, f) end) then n = n + 1 end end
+            log(("AD: my own air drops and events stopped (%d of 4)"):format(n))
+        end
+        for _, cn in ipairs({ "AirdropAircraft_C", "Master_AirdropContainer_C" }) do
+            for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+                if BD.here(a) and a:GetLocalRole() == 3 then BD.PF.unmark(a); pcall(function() a:K2_DestroyActor() end); log("AD: removed an air drop only this machine had") end
+            end
+        end
+    end
+    if not host or not (PK.on and next(PK.idx or {})) then return end
+    for _, a in ipairs(safe(function() return FindAllOf("Master_AirdropContainer_C") end, nil) or {}) do
+        local m = BD.here(a) and a.StaticMesh
+        if dnValid(m) then
+            local l, rot, id = m:K2_GetComponentLocation(), m:K2_GetComponentRotation(), BD.AD.id(a)
+            local s = BD.AD.last[id]
+            local still = s and math.abs(l.X - s.x) + math.abs(l.Y - s.y) + math.abs(l.Z - s.z) < 5
+            if not still then BD.AD.last[id] = { x = l.X, y = l.Y, z = l.Z, n = 0 }
+            else
+                if s.n % 10 == 0 then
+                    if s.n == 0 then log(("AD: a crate lies at %.0f,%.0f,%.0f - telling the joiners"):format(l.X, l.Y, l.Z)) end
+                    local o = a:K2_GetActorLocation()
+                    local v = { l.X - o.X, l.Y - o.Y, l.Z - o.Z, rot.Pitch, rot.Yaw, rot.Roll }
+                    for _, e in pairs(PK.idx) do
+                        if dnValid(e.p) then
+                            for i, x in ipairs(v) do pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.AD.K * 1000000 + id * 10 + i + (x + 100000) / 200000)) end) end
+                        end
+                    end
+                end
+                s.n = s.n + 1
+            end
+        end
+    end
+end
+BD.AD.told = function(v)
+    local n = math.floor(v)
+    local id, i = math.floor(n / 10), n % 10
+    local t = BD.AD.rx[id] or {}
+    BD.AD.rx[id] = t
+    t[i] = (v - n) * 200000 - 100000
+    if i ~= 6 or not (t[1] and t[2] and t[3] and t[4] and t[5]) then return end
+    BD.AD.rx[id] = nil
+    for _, a in ipairs(safe(function() return FindAllOf("Master_AirdropContainer_C") end, nil) or {}) do
+        local m = BD.here(a) and BD.AD.id(a) == id and a.StaticMesh
+        if dnValid(m) then
+            local o, l = a:K2_GetActorLocation(), m:K2_GetComponentLocation()
+            local w = { X = o.X + t[1], Y = o.Y + t[2], Z = o.Z + t[3] }
+            local d = math.sqrt((w.X - l.X)^2 + (w.Y - l.Y)^2 + (w.Z - l.Z)^2)
+            if d > 30 then
+                local ok = pcall(function() m:K2_SetWorldLocationAndRotation(w, { Pitch = t[4], Yaw = t[5], Roll = t[6] }, false, {}, true) end)
+                pcall(function() m:SetPhysicsLinearVelocity({ X = 0, Y = 0, Z = 0 }, false, FName("None")) end)
+                log(("AD: moved a crate %.1f m to where the host's lies -> %s"):format(d / 100, tostring(ok)))
+            end
+        end
+    end
+end
+gameLoop(1000, function() if worldSettled() then pcall(BD.AD.tick) end end)
 BD.PF.told = function(v)
     if v < 900000 then
         if not BD.PF.rx[v] then BD.PF.rx[v] = true; BD.PF.rxN = BD.PF.rxN + 1 end
@@ -6000,6 +6110,11 @@ BD.PF.hostTick = function()
         local k = BD.here(a) and BD.PF.key(a)
         if k and (k < 500 or a["Spawned?"]) then l[#l + 1] = k end
     end
+    local nc = #l
+    for _, a in ipairs(safe(function() return FindAllOf("BP_POIManager_C") end, nil) or {}) do
+        local i = BD.here(a) and a["Explored?"] and tonumber(a:GetFName():ToString():match("_C_(%d+)$") or "")
+        if i and i < 2000 then l[#l + 1] = 1000 + i end
+    end
     table.sort(l)
     local sig = table.concat(l, " ")
     for body, e in pairs(PK.idx) do
@@ -6007,7 +6122,7 @@ BD.PF.hostTick = function()
         BD.PF.sent[body] = s
         s.n = s.n + 1
         if dnValid(e.p) and (s.sig ~= sig or s.n % 6 == 0) then
-            if s.sig ~= sig then log(("PF: %d camps and events sent to a joiner"):format(#l)) end
+            if s.sig ~= sig then log(("PF: %d camps and events, %d explored places sent to a joiner"):format(nc, #l - nc)) end
             for _, k in ipairs(l) do pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.PF.K * 1000000 + k)) end) end
             pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.PF.K * 1000000 + 900000 + #l)) end)
             s.sig = sig
@@ -7451,6 +7566,7 @@ PK.hook = function()
         if k == BD.TH.K then pcall(BD.TH.gotValue, n - k * 1000000) end
         if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
         if k == PK.KXK then pcall(PK.gotLevelXP, me, (n - k * 1000000) / 100, "a kill") end
+        if k == BD.AD.K then pcall(BD.AD.told, n - k * 1000000) end
         if k == BD.PF.K then pcall(BD.PF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == BD.INF.K then pcall(BD.INF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == PK.HIDK then PK.hostId = math.floor(n - k * 1000000 + 0.5) end
