@@ -6742,18 +6742,31 @@ BD.vehFind = function(u)
     end
     return best
 end
--- Who sits where. The host's own game always makes the host the driver, so a
--- joiner in the same car is a passenger for as long as the host is in it; with
--- only joiners in it, whoever got in first drives. 0 = driver, 1 = front
--- right, 2 = behind the driver, 3 = back right.
+-- Who sits where: whoever got in first drives, host or joiner (SrKWaLLa: the
+-- host took the wheel from a friend who was driving). 0 = driver, 1 = front
+-- right, 2 = behind the driver, 3 = back right. The host's own game always
+-- treats the host as the driver, so while a joiner drives with the host in the
+-- car, the joiner's inputs are put back over the host's keys (BD.vehHostKeys).
 BD.vehHostIn = function(v)
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     local a = dnValid(me) and safe(function() return me:GetAttachParentActor() end, nil)
     return a and dnValid(a) and a:GetAddress() == v:GetAddress() or false
 end
+-- the host's turn in the order of getting in, for the car they're in now
+BD.vehHostN = function(v)
+    if not BD.vehHostIn(v) then return nil end
+    local h = BD.vh.host
+    if not h or h.v ~= v:GetAddress() then
+        BD.vh.n = (BD.vh.n or 0) + 1
+        h = { v = v:GetAddress(), n = BD.vh.n }
+        BD.vh.host = h
+    end
+    return h.n
+end
 BD.vehPlace = function(seat)
-    local n = BD.vehHostIn(seat.v) and 1 or 0
+    local hn = BD.vehHostN(seat.v)
+    local n = (hn and hn < seat.n) and 1 or 0
     for _, s in pairs(BD.vh.seat) do
         if s ~= seat and s.n < seat.n and dnValid(s.v) and dnValid(s.who) and s.v:GetAddress() == seat.v:GetAddress() then n = n + 1 end
     end
@@ -6774,8 +6787,50 @@ BD.vehSit = function(seat)
     end
     log(("VH: joiner is %s %s, attached at the %s"):format(place == 0 and "driving" or "a passenger in", className(v), how))
 end
+-- host: put a driving joiner's last inputs on the car
+BD.vehApply = function(seat)
+    local mc, i = BD.vehMove(seat.v), seat.inp
+    if not i or not dnValid(mc) then return end
+    pcall(function() mc:SetThrottleInput(i.t) end)
+    pcall(function() mc:SetBrakeInput(i.b) end)
+    pcall(function() mc:SetSteeringInput(i.s) end)
+    pcall(function() mc:SetHandbrakeInput(i.h) end)
+end
+-- host: my keys just ran; if a friend is driving this car, theirs count
+BD.vehHostKeys = function()
+    local s = BD.vh.driver
+    if s and dnValid(s.v) and dnValid(s.who) then BD.vehApply(s) end
+end
 -- host: swap seats when the host gets in or out, and forget joiners who left
 BD.vehSeats = function()
+    local driver
+    for _, s in pairs(BD.vh.seat) do
+        if dnValid(s.v) and dnValid(s.who) and BD.vehHostIn(s.v) then
+            if BD.vehPlace(s) == 0 then driver = s end
+            BD.vh.hostCar = s.v
+        end
+    end
+    if BD.vh.driver ~= driver then
+        BD.vh.driver = driver
+        log("VH: " .. (driver and "a friend is driving, I'm a passenger" or "no friend is driving me now"))
+    end
+    -- the host's own body: beside a driving friend, else back behind the wheel
+    local car = BD.vh.hostCar
+    if car and dnValid(car) and BD.vehHostIn(car) then
+        local want = driver and 1 or 0
+        if BD.vh.hostPlace ~= want then
+            BD.vh.hostPlace = want
+            local pc = dnLocalPC()
+            -- the host hangs on the car itself, not on the seat: measured from the
+            -- car's middle. (0,0,0) is under the floor, where their body tips the car.
+            pcall(function()
+                local l = car.PlayerLocation.RelativeLocation
+                pc.Pawn:K2_SetActorRelativeLocation({ X = l.X, Y = want == 1 and -l.Y or l.Y, Z = l.Z }, false, {}, true)
+            end)
+        end
+    else
+        BD.vh.hostCar, BD.vh.hostPlace = nil, nil
+    end
     for k, s in pairs(BD.vh.seat) do
         if not (dnValid(s.v) and dnValid(s.who)) then
             BD.vh.seat[k] = nil
@@ -6809,21 +6864,23 @@ BD.vehRx = function(who, u)
         local brake = (b & 2 ~= 0) and 1.0 or 0.0
         local hand = (b & 4 ~= 0)
         local steer = math.max(-1.0, math.min(1.0, u.C / 1000.0))
-        pcall(function() mc:SetThrottleInput(throttle) end)
-        pcall(function() mc:SetBrakeInput(brake) end)
-        pcall(function() mc:SetSteeringInput(steer) end)
-        pcall(function() mc:SetHandbrakeInput(hand) end)
+        seat.inp = { t = throttle, b = brake, s = steer, h = hand }
+        BD.vehApply(seat)
         BD.vh.inputs = (BD.vh.inputs or 0) + 1
     elseif u.A == BD.VEH_OUT and seat then
         local place = BD.vehPlace(seat)
         BD.vh.seat[key] = nil
+        if BD.vh.driver == seat then BD.vh.driver = nil end
         local v = seat.v
         local mc = dnValid(v) and BD.vehMove(v)
         -- only park the car when its driver leaves: the handbrake used to go on
         -- under a host who was still sitting in it, and nothing let it off
-        if place == 0 and dnValid(mc) then
+        if place == 0 and dnValid(mc) and not BD.vehHostIn(v) then
             pcall(function() mc:SetThrottleInput(0.0) end); pcall(function() mc:SetSteeringInput(0.0) end)
             pcall(function() mc:SetHandbrakeInput(true) end)
+        elseif place == 0 and dnValid(mc) then   -- the host takes over: let go of what the friend held
+            seat.inp = { t = 0.0, b = 0.0, s = 0.0, h = false }
+            BD.vehApply(seat)
         end
         pcall(function() who:K2_DetachFromActor(1, 1, 1) end)
         local l = dnValid(v) and safe(function() return v:K2_GetActorLocation() end, nil)
@@ -6966,6 +7023,17 @@ BD.vehRiders = function()
                 end
                 -- a moving car runs ahead of the last update; the doors are ~150 away
                 r.out = flat > 90 + spd * 0.4 and r.out + 1 or 0
+                if BD.vh.rideFirst[a] and dnValid(r.v) then
+                    -- one other person in my car: they sit where I don't
+                    local seat = r.v.PlayerLocation
+                    local me = dnLocalPC().Pawn
+                    local mine = BD.vh.mine and dnValid(BD.vh.mine) and BD.vh.mine:GetAddress() == r.v:GetAddress()
+                    local drive = mine and math.abs(me.RootComponent.RelativeLocation.Y) < 10
+                    if r.beside ~= drive then
+                        r.beside = drive
+                        pcall(function() p:K2_SetActorRelativeLocation({ X = 0, Y = drive and -2 * seat.RelativeLocation.Y or 0, Z = 0 }, false, {}, true) end)
+                    end
+                end
                 if r.out >= 2 then
                     BD.vh.ride[a] = nil
                     pcall(function() p:K2_DetachFromActor(1, 1, 1) end)
@@ -6977,6 +7045,7 @@ BD.vehRiders = function()
                 local flat, dz = 1e9, 0
                 if c then flat, dz = off(c.v) end
                 -- standing is 80 above the origin; our car can ride up on the body under it
+                -- in the wheel seat myself: the other one sits beside me
                 if flat < 60 and dz < 40 and dz > -120 then
                     local seat = safe(function() return c.v.PlayerLocation end, nil)
                     local taken = false
@@ -6984,6 +7053,7 @@ BD.vehRiders = function()
                     for _, o in pairs(BD.vh.ride) do if dnValid(o.v) and o.v:GetAddress() == c.v:GetAddress() then taken = true end end
                     if dnValid(seat) and pcall(function() p:K2_AttachToComponent(seat, FName("None"), 2, 2, 1, false) end) then
                         if taken then pcall(function() p:K2_SetActorRelativeLocation({ X = mine and -90 or 0, Y = -2 * seat.RelativeLocation.Y, Z = 0 }, false, {}, true) end) end
+                        BD.vh.rideFirst = BD.vh.rideFirst or {}; BD.vh.rideFirst[a] = not taken
                         pcall(function() p:SetActorEnableCollision(false) end)   -- their body pushed our car around
                         BD.vh.ride[a] = { v = c.v, out = 0 }
                         BD.vh.rideN = (BD.vh.rideN or 0) + 1
@@ -7272,6 +7342,7 @@ do
     end
 end
 BD.vehKeys = function()
+    if BD.vh.driver then BD.vehHostKeys(); return end
     if not BD.vh.mine or dnIsHost() then return end   -- in this order: dnIsHost is slow and this runs 50x a second
     local now = os.clock()
     -- the key events fire every frame while held; 0.1 s covers 10+ fps and
@@ -7376,7 +7447,7 @@ WS.rx = function(slot, v)
                 l and ("%.0f,%.0f"):format(l.X, l.Y) or "?", tostring(ok)))
         end
     elseif slot == 5 then
-        pcall(SL.wake)
+        pcall(v == 2 and SL.open or SL.wake)
     elseif slot == 4 then
         local pc = dnLocalPC()
         local me = pc and safe(function() return pc.Pawn end, nil)
@@ -7426,11 +7497,13 @@ SL.waitText = function(w)
     pcall(function() w.SleepButton:SetVisibility(1) end)   -- Collapsed
     pcall(function() w.SleepingText:SetText(FText("Waiting for your partner to lie down too...")) end)
 end
--- someone in this machine lay down (GoToBed ran and the sleep screen is up)
+-- someone in this machine lay down (the sleep screen is up)
 SL.lay = function()
     local w = SL.ui()
-    if not w or not SL.coop() then return end
+    if not w or not SL.coop() or SL.going then return end
+    if SL.inBed and SL.mine == w:GetAddress() then return end
     SL.inBed = true
+    SL.mine = w:GetAddress()
     SL.waitText(w)
     log("SL: I'm in bed, waiting for everyone")
     if dnIsHost() then
@@ -7480,6 +7553,9 @@ SL.check = function()
             pcall(function() p:Client_UpdateOxygenUI(PK.OXY - ((WS.K0 + 5) * 1000000 + 1)) end)
         end
         SL.joiners = {}
+        -- never leave the host behind a sleep screen
+        local left = SL.ui()
+        if left then pcall(function() left:Exit() end); log("SL: closed a sleep screen that stayed open") end
         SL.going = false
         SL.inBed = false
     end)
@@ -7493,7 +7569,72 @@ SL.wake = function()
     SL.inBed = false
     log("SL: the host woke us up -> " .. tostring(w ~= nil))
 end
+-- Tents don't use BedComponent: their Sleep option runs on the host for whoever
+-- picked it, and opens the sleep screen on the host's PC. A joiner got nothing,
+-- and the host got a second screen over their own and was stuck in it
+-- (SrKWaLLa + O-Bruto). Host: close the one a joiner asked for, and have the
+-- joiner's own game open it (oxygen carrier slot 5, value 2).
+SL.TENT = "/Game/Blueprints/BuildingSystem/Actors/Tents/BuildableMaster_Tent.BuildableMaster_Tent_C:OnServerExecuteInteract"
+SL.tentFor = function(who)
+    if not dnValid(who) then return end
+    local own, extra = nil, {}
+    for _, w in ipairs(safe(function() return FindAllOf("SleepingUI_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
+            if SL.inBed and w:GetAddress() == SL.mine then own = w else extra[#extra + 1] = w end
+        end
+    end
+    if #extra == 0 then return end
+    local pc = dnLocalPC()
+    local inv = safe(function() return pc.Pawn.BP_JigMultiplayer.InventoryWidgetRef end, nil)
+    if not (dnValid(inv) and safe(function() return inv:IsInViewport() end, false)) then inv = nil end
+    for _, w in ipairs(extra) do
+        -- Exit also gives the host their mouse and keys back
+        if own or inv then pcall(function() w:RemoveFromParent() end) else pcall(function() w:Exit() end) end
+    end
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    if (own or inv) and dnValid(lib) then
+        pcall(function() lib:SetInputMode_GameAndUIEx(pc, own or inv, 0, false, false) end)
+        pc.bShowMouseCursor = true
+    end
+    local ok = pcall(function() who:Client_UpdateOxygenUI(PK.OXY - ((WS.K0 + 5) * 1000000 + 2)) end)
+    log(("SL: a joiner uses a tent, closed %d sleep screen(s) here and opened theirs -> %s"):format(#extra, tostring(ok)))
+end
+SL.tentRan = function(by)
+    if not dnIsHost() then return end
+    local who = safe(function() return by:get() end, nil)
+    if not dnValid(who) then return end
+    local mine = safe(function() return who:IsLocallyControlled() end, true)
+    for _, ms in ipairs({ 60, 300, 800 }) do
+        gameDelay(ms, function() if mine then pcall(SL.lay) else pcall(SL.tentFor, who) end end)
+    end
+end
+-- joiner: the host says I picked Sleep in a tent
+SL.open = function()
+    if SL.ui() then pcall(SL.lay); return end
+    local cls, pc = StaticFindObject(SL.UI), dnLocalPC()
+    if not dnValid(cls) then pcall(LoadAsset, SL.UI:match("^(.-)%.")); cls = StaticFindObject(SL.UI) end
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    if not (dnValid(cls) and dnValid(pc) and dnValid(lib)) then return end
+    local ok, w = pcall(function() return lib:Create(pc, cls, pc) end)
+    if not (ok and dnValid(w)) then log("SL: couldn't open my sleep screen: " .. tostring(w):sub(1, 120)); return end
+    pcall(function() w:AddToViewport(0) end)
+    pcall(function() lib:SetInputMode_GameAndUIEx(pc, w, 0, false, false) end)
+    pc.bShowMouseCursor = true
+    log("SL: opened my own sleep screen")
+    SL.lay()
+end
+-- the tent class only loads with the first tent, and again after the main menu
+SL.tentHook = function()
+    local f = StaticFindObject(SL.TENT)
+    if not dnValid(f) or SL.tentFn == f:GetAddress() then return end
+    -- can be refused while the first tent is still loading: try again next time
+    local ok, e = pcall(RegisterHook, SL.TENT, function(_, _, by) pcall(SL.tentRan, by) end)
+    if ok then SL.tentFn = f:GetAddress() end
+    if ok or not SL.tentErr then log("SL: tent hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 160))) end
+    SL.tentErr = not ok
+end
 SL.hook = function()
+    if worldSettled() then pcall(SL.tentHook) end
     if SL.hooked or not worldSettled() then return end
     if not dnValid(StaticFindObject(SL.UI)) then pcall(LoadAsset, SL.UI:match("^(.-)%.")) end
     if not dnValid(StaticFindObject(SL.UI)) then return end
@@ -8038,7 +8179,7 @@ BD.vehHook = function()
     local okIn = pcall(RegisterHook, V .. "Interact_GetInVehicle", function(ctx)
         local v = safe(function() return ctx:get() end, nil)
         if not dnValid(v) then return end
-        if dnIsHost() then log("VH: get-in ran on the host for " .. className(v)); return end
+        if dnIsHost() then log("VH: get-in ran on the host for " .. className(v)); BD.vh.host = nil; pcall(BD.vehHostN, v); gameDelay(50, function() pcall(BD.vehSeats) end); return end
         BD.vh.mine, BD.vh.inAt = v, os.clock()
         log("VH: I got into " .. className(v) .. " -> " .. tostring(BD.vehSend(BD.VEH_IN, v)))
     end)
@@ -8072,6 +8213,18 @@ BD.vehHook = function()
             end
         end
     end) end)
+    -- the car's own keys: hooks run after them, so while a friend drives, theirs
+    -- are back on before the car moves
+    local D, nd = "/Game/Blueprints/Components/VehicleDrivingComponent.VehicleDrivingComponent_C", 0
+    pcall(function() StaticFindObject(D):ForEachFunction(function(fn)
+        local nm = fn:GetFName():ToString()
+        for _, k in ipairs({ "Forward", "Backwards", "Left", "Right", "Handbrake" }) do
+            if nm:find("^InpActEvt_IA_Vehicle" .. k .. "_") and pcall(RegisterHook, D .. ":" .. nm, function()
+                if BD.vh.driver then pcall(BD.vehHostKeys) end
+            end) then nd = nd + 1 end
+        end
+    end) end)
+    log("VH: car key hooks " .. nd)
     BD.vh.hooked = okIn and okOut
     log(("VH: vehicle hooks in=%s out=%s keys=%d"):format(tostring(okIn), tostring(okOut), nk))
 end
@@ -8105,7 +8258,8 @@ BD.hook = function()
         BD.vh.loop = true
         gameLoop(20, function() pcall(BD.vehKeys) end)   -- 20 ms: a released key reaches the host sooner
         gameLoop(2000, function() pcall(BD.vehGhosts) end)
-        gameLoop(300, function() if next(BD.vh.seat) then pcall(BD.vehSeats) end end)
+        gameLoop(300, function() if next(BD.vh.seat) or BD.vh.driver or BD.vh.hostCar then pcall(BD.vehSeats) end end)
+        gameLoop(1000, function() if BD.vh.host and dnIsHost() and not safe(function() return dnLocalPC().Pawn:GetAttachParentActor():IsValid() end, false) then BD.vh.host = nil end end)
         gameLoop(250, function()
             local ok, err = pcall(dnIsHost() and BD.vehTell or BD.vehRiders)
             if not ok and not BD.vh.viewErr then BD.vh.viewErr = true; log("VH: " .. tostring(err):sub(1, 150)) end
