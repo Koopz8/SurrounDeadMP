@@ -2991,6 +2991,32 @@ local function dnEnter(p)
     log(("DN: %s is DOWN (%ds to bleed out)"):format(className(p), DN.BLEED))
 end
 
+-- host: a revive stops the bleeding. It used to go on, and heavy bleeding takes
+-- the 30 health a revive gives in about 9 s, so they went straight down again.
+DN.patchUp = function(p)
+    local m = safe(function() return p.MedicalComponent end, nil)
+    if not dnValid(m) then return end
+    for _, f in ipairs({ "Bleed?", "HeavyBleed?" }) do
+        if safe(function() return m[f] end, false) == true then
+            pcall(function() m[f] = false end)
+            pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(m, FName(f)) end)
+            pcall(function() m["OnRep_" .. f](m) end)
+            log("DN: the revive stopped " .. f:gsub("%?", ""))
+        end
+    end
+end
+-- The game turns the screen gray by health when you are hurt or healed. The
+-- revive sets the health directly, so the gray stayed. Follow the health for a
+-- while after one.
+DN.ungray = function(me, left)
+    gameDelay(left and 2000 or 300, function()
+        if not dnValid(me) or DN.me or safe(function() return me["PlayerDead?"] end, false) == true then return end
+        pcall(function() me:SetPostProcessHealth(false) end)
+        left = (left or 90) - 1
+        if left > 0 and (dnHealth(me) or 100) < 70 then DN.ungray(me, left) end
+    end)
+end
+
 local function dnRestoreMove(p, d)
     local cmc = dnCMC(p)
     if not cmc then return end
@@ -3152,7 +3178,9 @@ local function dnHostTick()
             if d.rev >= 1 then
                 DN.down[key] = nil
                 dnRestoreMove(p, d)
+                DN.graceP, DN.graceT = key, os.clock() + 3   -- one zombie hit takes most of the 30 health
                 dnSetHealth(p, DN.UP_HP)
+                pcall(DN.patchUp, p)
                 dnPublish(p, 0)
                 log("DN: " .. className(p) .. " revived by " .. className(reviver))
             elseif d.t <= 0 then
@@ -4287,6 +4315,7 @@ local function dnLocalTick()
         pcall(function() me:UnCrouch(false) end)
         DN.me = nil
         log("DN: local player is back up")
+        DN.ungray(me)
         dnNotify("You're back on your feet", me)
     end
     -- partner down?
@@ -4362,6 +4391,7 @@ local function dnOnDamage(damaged, dmg, inst, causer)
         if (dd.rev or 0) == 0 then dd.t = dd.t - 2 end   -- hits don't count while being revived
         return
     end
+    if DN.graceP == key and os.clock() < DN.graceT then pcall(function() dmg:set(0.0) end); return end
     local h = dnHealth(a)
     if h and h - d <= 0 then
         if not dnHasReviver(a) then   -- nobody left to revive you: normal death
@@ -6235,7 +6265,11 @@ BD.vehRx = function(who, u)
         local r = dnValid(v) and safe(function() return v:GetActorRightVector() end, nil)
         if l and r then
             local side = (place % 2 == 1) and -250 or 250   -- passengers on the right get out on the right
-            pcall(function() who:K2_TeleportTo({ X = l.X - r.X * side, Y = l.Y - r.Y * side, Z = l.Z + 120 }, who:K2_GetActorRotation()) end)
+            pcall(function() who:SetActorEnableCollision(true) end)   -- or the teleport finds every spot free
+            for _, t in ipairs({ { side, 120 }, { -side, 120 }, { side, 300 }, { 0, 350 } }) do
+                local ok, did = pcall(function() return who:K2_TeleportTo({ X = l.X - r.X * t[1], Y = l.Y - r.Y * t[1], Z = l.Z + t[2] }, who:K2_GetActorRotation()) end)
+                if ok and did == true then break end
+            end
         end
         pcall(function() who:SetActorEnableCollision(true) end)
         pcall(function() who.CharacterMovement:SetMovementMode(1, 0) end)
@@ -6394,12 +6428,47 @@ BD.vehRiders = function()
         end
     end
 end
+-- Joiner: the same way out. One press is enough: still sitting there a second
+-- after asking to get out of a car that stands still means the game refused.
+-- Their game checks the driver's door even while the host drives, so a rock or
+-- the other player at that door kept them in for good.
+BD.vehJKey = function()
+    local v = BD.vh.mine
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if not v or not dnValid(v) or not dnValid(me) or os.clock() - (BD.vh.inAt or 0) < 2 then return end
+    local n = (BD.vh.jN or 0) + 1
+    BD.vh.jN = n
+    gameDelay(1000, function()
+        if BD.vh.jN ~= n or BD.vh.mine ~= v or not dnValid(v) or not dnValid(me) then return end
+        local q = safe(function() return v:GetVelocity() end, nil) or { X = 0, Y = 0, Z = 0 }
+        local spd = math.sqrt(q.X ^ 2 + q.Y ^ 2 + q.Z ^ 2)
+        local function door(fn) local t = {}; pcall(function() v[fn](v, t) end); return tostring(t["Can Exiting Car?"]) end
+        log(("VH: asked to get out and still in %s: speed %.0f, driver's door free %s, other door free %s"):format(className(v), spd, door("CheckCanExitCarDriverSide"), door("CheckCanExitCarPassengerSide")))
+        if spd > 150 then return end
+        local l, rot = v:K2_GetActorLocation(), v:K2_GetActorRotation()
+        for _, up in ipairs({ 150, 300 }) do
+            pcall(function() v:K2_SetActorLocationAndRotation({ X = l.X, Y = l.Y, Z = l.Z + up }, rot, false, {}, true) end)
+            pcall(function() v:ExitVehicle({}) end)   -- the hook on it tells the host
+            if BD.vh.mine ~= v then break end
+        end
+        pcall(function() v:K2_SetActorLocationAndRotation({ X = l.X, Y = l.Y, Z = l.Z }, rot, false, {}, true) end)
+        if BD.vh.mine == v then
+            BD.vh.mine = nil
+            BD.vehSend(BD.VEH_OUT, v)
+        end
+        if safe(function() return me["InVehicle?"] end, false) == true then pcall(function() me:VehicleInteraction(false, v) end) end
+        pcall(function() pc:ResetIgnoreInputFlags() end)
+        pcall(fixInput2); pcall(function() me:ResetVehicleCameraArmLength() end)
+        log("VH: got out of a car that wouldn't let me out -> " .. tostring(safe(function() return me["InVehicle?"] end, false) ~= true))
+    end)
+end
 -- Host: a way out of a vehicle that won't let go. The game refuses to let you
 -- out while both doors are blocked, and says nothing useful. Pressing F twice
 -- within 6 s in a car that stands still, and still sitting there a second later,
 -- lifts the car for a moment so its own way out finds room, and gives the keys back.
 BD.vehFKey = function()
-    if not dnIsHost() then return end
+    if not dnIsHost() then BD.vehJKey(); return end
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not dnValid(me) then return end
@@ -7386,7 +7455,7 @@ BD.vehHook = function()
         local v = safe(function() return ctx:get() end, nil)
         if not dnValid(v) then return end
         if dnIsHost() then log("VH: get-in ran on the host for " .. className(v)); return end
-        BD.vh.mine = v
+        BD.vh.mine, BD.vh.inAt = v, os.clock()
         log("VH: I got into " .. className(v) .. " -> " .. tostring(BD.vehSend(BD.VEH_IN, v)))
     end)
     local okOut = pcall(RegisterHook, V .. "ExitVehicle", function(ctx, can)
