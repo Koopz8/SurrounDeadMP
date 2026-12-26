@@ -1715,12 +1715,16 @@ one was tried on the 9900K with two games; not recreated means just that.
   *infection bar*, *shake*, *crawlers thrown out of the ground*, *missing HUD*
   (put back in ~8 s).
 
-**Not recreated:** host crash at the end of the laptop bandit quest. The host
-shot the last bandit on 0.1.20 in all three `EliminateBandits` quests (started with
-`BP_BountyQuestManager_C:CallRandomEvent`), also with four personal quests active
-and after truck rides: no crash at a quest's end. The quests give XP only.
-ShariDC's log has no "quest reward" line, so it crashed before the joiner's
-reward. Needs the host's `Saved\Crashes` folder. Also not recreated: bodies vanishing (12 kills
+**Host crash at the end of a party quest (ShariDC), found after the first 0.1.21
+upload:** the friend left and rejoined. `NarrativePartyComponent.PartyMembers`
+keeps a player who left, and after garbage collection that is an empty pointer:
+the next party quest to finish crashes the host (access violation reading 0).
+`QP.prune` (every 250 ms on the host) rebuilds `PartyMembers` and
+`PartyMemberStates` from members whose controller still exists. To test: friend
+rejoins, `KismetSystemLibrary:CollectGarbage()`, finish a bounty. A new game
+without a rejoin never showed it.
+
+**Not recreated:** bodies vanishing (12 kills
 watched, all stayed), op142's second car (8 orders; one possible cause fixed),
 cleared infestations coming back.
 
@@ -1737,3 +1741,8 @@ the game (a test mistake, seen once): load it and check `dnValid` first.
 while Steam installed a game (half the frames), and in `apart` the game's main menu
 never loaded on the host (17 actors, no `MenuWidget_C`, two reloads didn't help;
 also seen Dec 18 and 20). Both passed when run again.
+With `QP.prune` added: `quest`, `persist`, `downed` passed. `walk` failed twice at
+half the frame rate while OpenBloodMoney and a RoMMO test job ran on the same PC
+(129 frames and a bare pass without the change in between). The change costs 0.1 ms
+per call, and the host's frame rate was the same with it on and off. Check for
+other games and test jobs before trusting `walk`.

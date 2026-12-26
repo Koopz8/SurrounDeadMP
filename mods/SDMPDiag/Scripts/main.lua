@@ -3744,7 +3744,31 @@ QP.rewardsForAll = function()
     end
     if n > 0 then QP.rwN = (QP.rwN or 0) + n; if QP.rwN <= 40 then log(("QP: %d quest reward(s) now go to every party member"):format(n)) end end
 end
+-- A player who left stays in the party's lists (Narrative never takes them
+-- out). Once their component is cleared the list holds an empty pointer, and
+-- the game crashes on it when the next party quest ends. Keep only members
+-- whose player is still here.
+QP.prune = function()
+    if not dnValid(QP.party) then return end
+    local ms, st = QP.party.PartyMembers, QP.party.PartyMemberStates
+    local keep, ps, n = {}, {}, #ms
+    for i = 1, n do
+        local c = ms[i]
+        local o = dnValid(c) and safe(function() return c:GetOwner() end, nil)
+        if dnValid(o) and not safe(function() return o.bActorIsBeingDestroyed end, false) then
+            keep[#keep + 1] = c
+            local s = safe(function() return o.PlayerState end, nil)
+            if dnValid(s) then ps[#ps + 1] = s end
+        end
+    end
+    if #keep == n or #ps ~= #keep then return end
+    ms:Empty(); st:Empty()
+    for i, c in ipairs(keep) do ms[i] = c end
+    for i, s in ipairs(ps) do st[i] = s end
+    log(("QP: took %d player(s) who left out of the party, %d left"):format(n - #keep, #QP.party.PartyMembers))
+end
 QP.hostTick = function()
+    pcall(QP.prune)
     QP.t = QP.t + 1
     if QP.t % 8 ~= 0 then return end   -- every 2 s
     QP.hook()
