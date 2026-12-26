@@ -5672,6 +5672,8 @@ BD.gearTick = function()
     BD.OWN.hook()
     pcall(BD.placeTick)
     pcall(BD.moveTick)
+    BD.twinN = (BD.twinN or 0) + 1
+    if BD.twinN % 3 == 0 then pcall(BD.twinSweep) end
     if not BD.addHooked and dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then
         BD.addHooked = true
         local ok, err = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count)
@@ -6832,10 +6834,52 @@ BD.laNote = function(ctx, from, to, uid, rot, idx, cont)
     }
     -- only container -> player moves (Loot All); a player rearranging their own bag is left alone
     if not (dnValid(r.from) and dnValid(r.to)) or r.from:GetAddress() == r.to:GetAddress() then return end
+    -- a trader keeps the rest of the stack after a sale, which looks like a
+    -- refused move: trying again bought the same thing over and over
+    if BD.isShop(r.from) or BD.isShop(r.to) then return end
     BD.la.q[#BD.la.q + 1] = r
     BD.la.stamp = (BD.la.stamp or 0) + 1
     local mine = BD.la.stamp
     gameDelay(300, function() if BD.la.stamp == mine then pcall(BD.laRun) end end)
+end
+BD.isShop = function(jig)
+    local o = safe(function() return jig:GetOwner() end, nil)
+    return dnValid(o) and className(o):find("Trader") ~= nil
+end
+-- joiner: settlements are put together at runtime, by every machine for itself,
+-- and the host's version arrives on top. So a joiner had two traders, crafting
+-- stations and quest givers in one spot, and half the time used their own: a
+-- shop the host knows nothing about, where the stock is empty and a sale never
+-- finishes. Ours goes when the host's stands in the same place.
+BD.TWINS = { "BP_TraderMaster_C", "BP_CraftingStation_C", "BP_CookingStation_C",
+             "BP_QuestGiver_SettlementOfficer_C", "BP_AISpawner_SettlementSurvivors_C" }
+BD.twinSweep = function()
+    for _, cn in ipairs(BD.TWINS) do
+        local mine, real = {}, {}
+        for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            if BD.here(a) and safe(function() return a.bReplicates end, false) then
+                local role = safe(function() return a:GetLocalRole() end, 0)
+                if type(role) == "userdata" then role = safe(function() return role:get() end, 0) end
+                local l = safe(function() return a:K2_GetActorLocation() end, nil)
+                if l and role ~= 0 then
+                    local t = role == 3 and mine or real
+                    t[#t + 1] = { a = a, c = className(a), l = l }
+                end
+            end
+        end
+        for _, m in ipairs(mine) do
+            -- not from under an open window
+            if safe(function() return m.a["CurrentlyInteracting?"] end, false) ~= true then
+                for _, r in ipairs(real) do
+                    if r.c == m.c and (r.l.X - m.l.X)^2 + (r.l.Y - m.l.Y)^2 + (r.l.Z - m.l.Z)^2 < 25 * 25 then
+                        local ok = pcall(function() m.a:K2_DestroyActor() end)
+                        log(("TW: removed our own copy of %s at %.0f,%.0f, the host's is there -> %s"):format(m.c, m.l.X, m.l.Y, tostring(ok)))
+                        break
+                    end
+                end
+            end
+        end
+    end
 end
 BD.laRun = function()
     local q = BD.la.q
