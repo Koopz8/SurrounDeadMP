@@ -5053,9 +5053,56 @@ BD.receive = function(jig, payload)
     pcall(function() comp.DARef = da end)
     pcall(function() comp["ReplacingObject?"] = rep end)
     pcall(function() comp.ReplacingActor = ra end)
+    if rep then pcall(BD.moveShare, comp) end
     BD.pending[key] = { rep = rep }
     BD.rx = BD.rx + 1
     log(("BD: joiner is building %s%s"):format(bdPath(da), rep and (" (moving " .. className(ra) .. ")") or ""))
+end
+-- host: something built is about to be moved. The game moves the actor itself but
+-- doesn't send its new place, so it stayed put on the other players' screens.
+BD.moveShare = function(comp)
+    local c = safe(function() return comp:get() end, nil) or comp
+    if not dnValid(c) or c["ReplacingObject?"] ~= true then return end
+    local a = c.ReplacingActor
+    if dnValid(a) and safe(function() return a.bReplicates end, false) then pcall(function() a:SetReplicateMovement(true) end) end
+end
+-- joiner: the thing I'm moving has arrived at its new place -> leave moving mode
+BD.moveTick = function()
+    local comp = safe(function() return dnLocalPC().Pawn.BuildingComponent end, nil)
+    local a = dnValid(comp) and comp["BuildModeOn?"] == true and comp["ReplacingObject?"] == true and comp.ReplacingActor or nil
+    if dnIsHost() or not dnValid(a) then BD.moving = nil; return end
+    local l, r = a:K2_GetActorLocation(), a:K2_GetActorRotation()
+    local m = BD.moving
+    if not m or m.a ~= a:GetAddress() then BD.moving = { a = a:GetAddress(), x = l.X, y = l.Y, z = l.Z, w = r.Yaw }; return end
+    if math.abs(l.X - m.x) + math.abs(l.Y - m.y) + math.abs(l.Z - m.z) < 1 and math.abs(r.Yaw - m.w) < 0.5 then return end
+    BD.moving = nil
+    log("BD: it's in its new place, leaving moving mode -> " .. tostring(pcall(function() comp:Event_StopBuildMode() end)))
+end
+-- host: a joiner picked Move on something built. The game runs that here and
+-- always puts the host's own player into moving mode; the joiner's never started
+-- (SrKWaLLa). Stop the host's, start it on the joiner's PC (Event_LaunchBuildMode
+-- is a client RPC); from there it's a joiner's build like any other.
+BD.moveFor = function(jig, actor)
+    local who = safe(function() return jig:GetOwner() end, nil)
+    if not dnValid(who) or safe(function() return who:IsLocallyControlled() end, true) then return end
+    local a = safe(function() return actor:get() end, nil) or actor
+    if not dnValid(a) or not className(a):find("^Buildable") then return end
+    local function look()
+        if not (dnValid(a) and dnValid(who)) then return true end
+        if os.clock() - (BD.launchAt or -10) > 1 then return false end   -- the host's own, from before
+        local mine = safe(function() return dnLocalPC().Pawn.BuildingComponent end, nil)
+        if not dnValid(mine) or mine["ReplacingObject?"] ~= true or mine["BuildModeOn?"] ~= true then return false end
+        local ra, da = mine.ReplacingActor, mine.DARef
+        if not (dnValid(ra) and dnValid(da)) or ra:GetAddress() ~= a:GetAddress() then return false end
+        local o1 = pcall(function() mine:Event_StopBuildMode() end)
+        local o2, e = pcall(function() who.BuildingComponent:Event_LaunchBuildMode(da, true, a) end)
+        log(("BD: a joiner moves %s: stopped it on my side %s, started theirs %s %s"):format(className(a), tostring(o1), tostring(o2), o2 and "" or tostring(e):sub(1, 120)))
+        return true
+    end
+    local done = false
+    for _, ms in ipairs({ 1, 60, 200, 500 }) do
+        gameDelay(ms, function() if not done then done = safe(look, false) end end)
+    end
 end
 -- host: after a joiner's Svr_SpawnBuild ran
 BD.afterSpawn = function(comp)
@@ -5066,6 +5113,8 @@ BD.afterSpawn = function(comp)
     if not pend then log("BD: joiner built without telling me what - nothing spawned"); return end
     BD.pending[who:GetAddress()] = nil
     if pend.rep then
+        local a = comp.ReplacingActor
+        if dnValid(a) then pcall(function() a:ForceNetUpdate() end) end
         pcall(function() comp.DARef = nil end)
         log("BD: joiner moved a build")
         return
@@ -5535,6 +5584,7 @@ BD.gearTick = function()
     end
     BD.OWN.hook()
     pcall(BD.placeTick)
+    pcall(BD.moveTick)
     if not BD.addHooked and dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then
         BD.addHooked = true
         local ok, err = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count)
@@ -8263,7 +8313,7 @@ BD.hook = function()
     if not dnValid(cls) then return end
     BD.tries = BD.tries + 1
     local ok1 = pcall(RegisterHook, BD_COMP .. "Event_LaunchBuildMode", function(ctx)
-        if dnIsHost() then return end
+        if dnIsHost() then BD.launchAt = os.clock(); pcall(BD.moveShare, ctx); return end
         local comp = safe(function() return ctx:get() end, nil)
         if dnValid(comp) then pcall(BD.send, comp) end
     end)
@@ -8276,6 +8326,7 @@ BD.hook = function()
         if not dnIsHost() then return end
         local jig = safe(function() return ctx:get() end, nil)
         if dnValid(jig) then
+            pcall(BD.moveFor, jig, actor)
             local ok, err = pcall(BD.receive, jig, payload)
             if not ok then log("BD: receive error " .. tostring(err):sub(1, 150)) end
         end
