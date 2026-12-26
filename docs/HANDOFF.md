@@ -1746,7 +1746,9 @@ before it. `walk` FAILED 4 of 4 (10-45% put back) and passed 2 of 2 without it, 
 while a RoMMO test job and partly OpenBloodMoney loaded the same PC (84% CPU). In one
 session with `QP.prune` switched on and off: 36 walks, setbacks in 4 of 18 on and
 2 of 18 off (11 steps against 8), so no clear difference; 0.1 ms a call.
-**To do:** `walk` again on a quiet PC.
+On a quiet PC the same night (load 1% before the first run, 6% after it) `walk` passed
+2 of 2: 155 frames, 1% put back; 144 frames, 8% put back (the limit is 10%). The
+second run was close, so don't read `walk` results from a busy PC.
 
 - Released 2026-12-25 as 0.1.21-beta on Nexus (0.1.20 archived) and in
   #surroundead-releases with the ping, on Mason's go. The first 0.1.21 upload lacked
