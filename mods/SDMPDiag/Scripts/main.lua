@@ -5012,6 +5012,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.MHIT then gameDelay(1, function() local ok, e = pcall(BD.WS.meleeRx, who, u); if not ok then log("WPN: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.INF.TAG then gameDelay(1, function() local ok, e = pcall(BD.INF.rx, who, u); if not ok then log("INF: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
+    if u.A == BD.CR.TAG then gameDelay(50, function() local ok, e = pcall(BD.CR.redo, who); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.MK.TAG then gameDelay(50, function() pcall(BD.MK.rx, u) end); return end
@@ -8214,6 +8215,40 @@ gameLoop(4000, function() pcall(PK.sendHostId); local ok, e = pcall(PK.progTick)
 -- Crafting trace (cheap, crafting is rare): the Jig inventory already does
 -- crafting as server requests (SERVER_RequestCraftItem -> host crafts ->
 -- CLIENT_ItemCraftedResponse), so this only logs it. "CR:" lines.
+-- A joiner's craft at a workbench was sometimes refused by the host although the
+-- materials were there (SrKWaLLa: nails; the item shows up and is gone again).
+-- Not seen here. When the joiner is told no, the host looks for itself: count
+-- the materials, take them, hand over the item. Also says why if it can't.
+BD.CR = { TAG = 0x53444352, last = {} }
+BD.CR.id = function(e) return safe(function() return e["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"] end, nil) end
+BD.CR.n = function(e) return math.max(1, tonumber(safe(function() return e["Count_8_DD79AF2A46126A338C8DCCB4616D91CD"] end, 1)) or 1) end
+BD.CR.redo = function(who)
+    local r = BD.CR.last[who:GetAddress()]
+    if not r or not r.idx or os.clock() - r.at > 10 or not dnValid(r.comp) then log("CR: a joiner's craft was refused, and I don't know which"); return end
+    local rec = r.comp.ItemsToCraft[r.idx + 1]
+    local out = rec["ItemToCraft_4_D2CE3CA74FD5DD913A8E86BB23414908"]
+    local need = rec["ItemsNeeded_8_03B3B6B348EE04631090FFB588341C30"]
+    local da = BD.CR.id(out)
+    if not dnValid(da) then log("CR: a joiner's craft was refused, no item in recipe " .. r.idx); return end
+    local name, have, take, jig = bdPath(da):match("([%w_]+)$") or "?", BD.PJ.contents(who), {}, who.BP_JigMultiplayer
+    for i = 1, #need do
+        local want, n = BD.CR.id(need[i]), BD.CR.n(need[i])
+        if not dnValid(want) then log("CR: can't read what " .. name .. " needs"); return end
+        local left, total = n, 0
+        for _, it in ipairs(have) do
+            if it.da:GetAddress() == want:GetAddress() then
+                total = total + it.n
+                local k = math.min(left, it.n)
+                if k > 0 then take[#take + 1] = { g = it.g, n = k }; left = left - k end
+            end
+        end
+        if left > 0 then log(("CR: a joiner's %s was refused: they have %d of %d %s"):format(name, total, n, bdPath(want):match("([%w_]+)$") or "?")); return end
+    end
+    if BD.PJ.giveBack(who, { { da = da, n = BD.CR.n(out) } }) < 1 then log("CR: a joiner's " .. name .. " was refused, and I couldn't add it either"); return end
+    local ok = true
+    for _, t in ipairs(take) do ok = pcall(function() jig:SERVER_RequestConsumeItem(jig, t.g, t.n, "") end) and ok end
+    log(("CR: a joiner's %s was refused, made it for them; materials taken -> %s"):format(name, tostring(ok)))
+end
 BD.crHook = function()
     if BD.crHooked then return end
     BD.crHooked = true
@@ -8223,11 +8258,19 @@ BD.crHook = function()
         local o = safe(function() return jig:GetOwner() end, nil)
         log(("CR: craft request on the host from %s, recipe %s via %s"):format(
             (dnValid(o) and safe(function() return o:IsLocallyControlled() end, true) == false) and "a joiner" or "the host",
-            tostring(safe(function() return idx:get() end, "?")), tostring(safe(function() return className(comp:get()) end, "?"))))
+            tostring(safe(function() return idx:get() end, "?")), tostring(safe(function() return className(comp:get():GetOwner()) end, "?"))))
+        if dnValid(o) and safe(function() return o:IsLocallyControlled() end, true) == false then
+            BD.CR.last[o:GetAddress()] = { comp = safe(function() return comp:get() end, nil), idx = tonumber(safe(function() return idx:get() end, nil)), at = os.clock() }
+        end
     end)
     local ok2 = pcall(RegisterHook, J .. "ClientFuncItemCrafted", function(ctx, tmp, added, success)
         if dnIsHost() then return end
-        log("CR: host answered my craft: success=" .. tostring(safe(function() return success:get() end, "?")))
+        local good = safe(function() return success:get() end, nil)
+        log("CR: host answered my craft: success=" .. tostring(good))
+        if good == false then
+            local me = safe(function() return dnLocalPC().Pawn end, nil)
+            if dnValid(me) then bdForward(me, me.BP_JigMultiplayer, { A = BD.CR.TAG, B = 0, C = 0, D = 0 }) end
+        end
     end)
     log(("CR: crafting trace hooks %s/%s"):format(tostring(ok1), tostring(ok2)))
 end
