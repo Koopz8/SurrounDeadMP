@@ -1754,3 +1754,53 @@ second run was close, so don't read `walk` results from a busy PC.
   #surroundead-releases with the ping, on Mason's go. The first 0.1.21 upload lacked
   `QP.prune` (md5 9d7ef666..., no downloads) and was replaced under the same version
   number (md5 588920c9...) before the Discord post.
+
+## 0.1.22 work: the reports on 0.1.21-beta (2026-12-26)
+
+Reporters: IRISHBASTARD (clothes), SrKWaLLa (joins O-Bruto 2.0), didianak. Everything
+below was recreated with two games unless it says otherwise.
+
+**The pattern behind most of it:** a joiner's interaction runs on the host, and the
+game then uses `GetPlayerCharacter(0)`: the host's feet, screen or inventory.
+
+- **Clothes:** skin parts under clothes are hidden again when someone changes
+  (`CS.MARK`, `CS.watchLooks`, `CS.keepClothing`).
+- **Driving:** first one in keeps the wheel, the other is a passenger (`BD.vehHostN`,
+  `BD.vehPlace`, `BD.vehApply`, `BD.vehHostKeys`).
+- **Sleeping:** host no longer sticks on the prompt, a joiner can sleep (`SL.TENT`).
+- **Dropped items** (`CS.looseItems`), **moving built things** (`BD.moveTick`),
+  **bottles** (`BD.addedHere`, `BD.PU.take`), **chopped wood** (`BD.HV`).
+- **Workbench:** SrKWaLLa's failure was NOT recreated. `BD.CR.redo`: when the host
+  refuses a craft it checks the materials itself, hands over the item, logs why.
+- **Selling:** the joiner's game made its own trader on top of the host's.
+  `BD.twinSweep` removes own copies of settlement actors ("TW: removed our own copy").
+  Loot All's retry leaves shops alone (it could buy the whole stock). The locked
+  storage didianak saw was never seen; the stuck sale is only its likely cause.
+- **Flashlights, gun lights:** `BD.LT`. The joiner's game doesn't know the contents
+  of items inside items (batteries). Brightness rides on the replicated
+  `Flashlight.RelativeScale3D`. Small tactical light and laser combo not tested, nor
+  an empty battery.
+- **Special zombies:** every machine rolled acidic / grenadier / radiated / screamer /
+  sprinter for itself. The host sends the kind in the swing signal (montage index
+  16 + kind, 31 = killed by a headshot, which stops the acidic blast); joiners' own
+  roll chances are 0 (`ZA.KINDS`, `ZA.dress`, `ZA.boom`). A grenadier's fuse is ~2.7 s
+  in both games. `Damage_Headshot_C` is the game's headshot damage type.
+- **Car stutter, three causes, none in the car code:**
+  1. `BD.PF.apply` on the joiner took ~0.9 s every 30 s: `LoadAsset` does nothing,
+     silently, with a bare package path, so ~12-25 camps were searched and failed
+     again each time. `LoadAsset` is now wrapped to add the object name; missing camps
+     are made one per 250 ms, 3 tries each. 883 ms -> 3 ms, 12 of 12 camps (was 1).
+     SrKWaLLa's own log had the failure every 30 s.
+  2. `drHostTick` searched 24 door classes in one frame (~0.1 s, every 2 s): three
+     classes per tick now.
+  3. `listControllers` searched all objects ~50 times a second: shared for 0.2 s.
+  Host frame 24.9 -> 14.2 ms on average, worst 170 -> 46 ms (part of that may be a
+  quieter PC). Same drive: joiner's car 12.5 m jump -> 10 cm, no frame over 90 ms in
+  two minutes in either game.
+
+**Testing notes:** one host crash (access violation at 0) while a test script listed
+all effect components with `GetFullName`; 48 special zombies in 24 s afterwards ran
+clean, so the script is the likely cause, not proven. Teleporting a car with a joiner
+in it far away throws the joiner out on their side only (test artefact).
+Per-frame measuring: hook the local character's ReceiveTick, compare each step with
+speed x this or the previous frame time (the car runs one frame behind).
