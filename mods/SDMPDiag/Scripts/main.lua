@@ -4242,6 +4242,21 @@ local function joinerRespawnSweep()
         end)
     end
     if addr then RS.pawn = addr end
+    -- a joiner without any HUD at all (reported once, cause unknown): make one
+    if RS.t % 1 == 0 and not dead then
+        local up = false
+        for _, w in ipairs(safe(function() return FindAllOf("BP_Ingame_C") end, nil) or {}) do
+            if dnValid(w) and safe(function() return w:IsInViewport() end, false) then up = true; break end
+        end
+        RS.noHud = up and 0 or (RS.noHud or 0) + 1
+        if RS.noHud >= 8 and (RS.hudMade or 0) < 5 then
+            RS.noHud, RS.hudMade = 0, (RS.hudMade or 0) + 1
+            log("RS: no HUD on the screen for 8 s - making it again")
+            local w = safe(function() return me.InGameUI end, nil)
+            if dnValid(w) then pcall(function() w:AddToViewport(0); w:SetVisibility(4) end) end   -- made, but not on the screen
+            pcall(buildUI)
+        end
+    end
 end
 
 -- Time of day. Each machine runs its own Ultra Dynamic Sky; the plugin's own
@@ -5818,6 +5833,19 @@ ZA.ownSweep = function()
             if ZA.ownN <= 10 then log(("ZA: removed a %s only this machine had -> %s"):format(cn, tostring(ok))) end
         end
     end
+    -- the people a shared quest puts in a camp: the quest runs on both machines
+    -- and each one makes its own. (Ones that stand in the level and aren't sent
+    -- over the network belong here: bReplicates is false on those.)
+    ZA.ownT = (ZA.ownT or 0) + 1
+    if ZA.ownT % 4 ~= 0 then return end
+    for _, b in ipairs(safe(function() return FindAllOf("BP_MasterAICharacter_C") end, nil) or {}) do
+        if BD.here(b) and not className(b):find("Trader") and safe(function() return b:GetLocalRole() == 3 and b.bReplicates == true end, false) then
+            ZA.ownB = (ZA.ownB or 0) + 1
+            local cn = className(b)
+            local ok = pcall(function() b:K2_DestroyActor() end)
+            if ZA.ownB <= 20 then log(("ZA: removed a %s only this machine had -> %s"):format(cn, tostring(ok))) end
+        end
+    end
 end
 gameLoop(1000, function()
     if not worldSettled() then return end
@@ -5826,6 +5854,167 @@ gameLoop(1000, function()
     if not ok and not BD.INF.err then BD.INF.err = true; log("INF: " .. tostring(e):sub(1, 200)) end
 end)
 gameLoop(250, function() if worldSettled() and not dnIsHost() then pcall(ZA.ownSweep) end end)
+-- Camps and event sites. About 75 spots in the level (BP_PrefabSpawner_C_<n>,
+-- BP_PrefabSpawner_Dynamic_C_<n>) each roll a die 3 s after the map starts:
+-- a camp is put there or the spot removes itself. Every machine rolled its own,
+-- so half the joiner's camps weren't there for the host and the other way round,
+-- with their map markers. The host sends which spots have something (the numbers
+-- in the names are the same everywhere) and the joiner makes the same ones.
+BD.PF = { K = 87, id = {}, sent = {}, rx = {}, rxN = 0, have = {} }
+BD.PF.key = function(a)
+    local dyn, i = a:GetFName():ToString():match("^BP_PrefabSpawner(_?%a*)_C_(%d+)$")
+    i = tonumber(i)
+    if not i or i >= 400 or (dyn ~= "" and dyn ~= "_Dynamic") then return nil end   -- made at run time
+    return (dyn == "" and 0 or 500) + i
+end
+BD.PF.path = function(o) return dnValid(o) and safe(function() return o:GetFullName():match("^%S+%s+(.+)$") end, nil) or nil end
+-- joiner, while the map starts: remember what each spot would make (most are
+-- gone after their roll), and let the roll fail
+BD.PF.grab = function()
+    if dnIsHost() then return end
+    local w = UEHelpers.GetWorld()
+    w = dnValid(w) and w:GetAddress() or nil
+    if w ~= BD.PF.world then BD.PF.world, BD.PF.t0, BD.PF.have, BD.PF.rx, BD.PF.rxN = w, nil, {}, {}, 0 end
+    if BD.PF.t0 and os.clock() - BD.PF.t0 > 20 then return end
+    local n, late = 0, 0
+    for _, a in ipairs(safe(function() return FindAllOf("BP_PrefabSpawner_C") end, nil) or {}) do
+        local k = BD.here(a) and BD.PF.key(a)
+        if k then
+            BD.PF.t0 = BD.PF.t0 or os.clock()
+            if not BD.PF.id[k] then
+                local l, rot = a:K2_GetActorLocation(), a:K2_GetActorRotation()
+                BD.PF.id[k] = { cls = BD.PF.path(a.Prefab), x = l.X, y = l.Y, z = l.Z, yaw = rot.Yaw, mk = a["Marker?"] == true, tex = BD.PF.path(a["Marker Texture"]),
+                    title = safe(function() return a["Marker Title"]:ToString() end, ""), desc = safe(function() return a["Marker Description"]:ToString() end, "") }
+                n = n + 1
+            end
+            if k < 500 and a.Chance ~= 0 then a.Chance = 0.0; a["RandomPossibilityToSpawn?"] = true end
+        end
+    end
+    if n > 0 then log(("PF: %d camp spots noted"):format(n)) end
+end
+gameLoop(200, function() pcall(BD.PF.grab) end)
+BD.PF.find = function(k)   -- the camp standing on spot k here
+    local d = BD.PF.id[k]
+    if dnValid(BD.PF.have[k]) and BD.here(BD.PF.have[k]) then return BD.PF.have[k] end
+    for _, p in ipairs(d and d.cls and safe(function() return FindAllOf(d.cls:match("([%w_]+)$")) end, nil) or {}) do
+        if BD.here(p) then
+            local l = p:K2_GetActorLocation()
+            if (l.X - d.x)^2 + (l.Y - d.y)^2 < 1000^2 then BD.PF.have[k] = p; return p end
+        end
+    end
+end
+-- The camp's crates, traders, turrets and spawners are networked: the host's
+-- come by themselves, so the joiner's own copies in the same spot go.
+BD.PF.clean = function(p)
+    if not BD.here(p) then return 0 end
+    local ch, n = {}, 0
+    pcall(function() p:GetAllChildActors(ch, true) end)
+    for _, c in pairs(ch) do
+        local o = c
+        if type(c) == "userdata" and not pcall(function() return c:GetFName() end) then o = safe(function() return c:get() end, nil) end
+        if BD.here(o) and safe(function() return o:GetLocalRole() end, 0) == 3 and (o.bReplicates or className(o):find("AISpawn")) then
+            if pcall(function() o:K2_DestroyActor() end) then n = n + 1 end
+        end
+    end
+    return n
+end
+BD.PF.unmark = function(a)
+    local m = safe(function() return a.Marker end, nil)
+    if not dnValid(m) then return end
+    for _, w in ipairs(safe(function() return FindAllOf("W_WorldMarker_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w["Target Actor"]:GetAddress() end, 0) == m:GetAddress() then pcall(function() w:RemoveFromParent() end) end
+    end
+    pcall(function() m:K2_DestroyActor() end)
+end
+BD.PF.make = function(k)
+    local d = BD.PF.id[k]
+    if not (d and d.cls) then return "unknown spot" end
+    local cls = StaticFindObject(d.cls)
+    if not dnValid(cls) then pcall(LoadAsset, d.cls:match("^(.-)%.")); cls = StaticFindObject(d.cls) end
+    local sc = BD.PF.spCls
+    if not (dnValid(cls) and dnValid(sc)) then return "class not loaded" end
+    local pc, gs, h = dnLocalPC(), StaticFindObject("/Script/Engine.Default__GameplayStatics"), math.rad(d.yaw) / 2
+    local tr = { Rotation = { X = 0, Y = 0, Z = math.sin(h), W = math.cos(h) }, Translation = { X = d.x, Y = d.y, Z = d.z }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+    local a = gs:BeginDeferredActorSpawnFromClass(pc, sc, tr, 1, nil, 0)
+    if not dnValid(a) then return "no spawner" end
+    a.Prefab = cls
+    a["DynamicEvent?"], a["RandomPossibilityToSpawn?"], a["BypassSpawnChecks?"], a["Marker?"] = true, false, true, d.mk
+    local tx = d.tex and StaticFindObject(d.tex)
+    if d.tex and not dnValid(tx) then pcall(LoadAsset, d.tex:match("^(.-)%.")); tx = StaticFindObject(d.tex) end
+    if dnValid(tx) then a["Marker Texture"] = tx end
+    pcall(function() a["Marker Title"] = FText(d.title); a["Marker Description"] = FText(d.desc) end)
+    gs:FinishSpawningActor(a, tr, 0)
+    a:SpawnRandomEvent()
+    return "made"
+end
+BD.PF.apply = function()
+    local want = BD.PF.want
+    if not want or dnIsHost() then return end
+    local here, gone, made, kept, fail = {}, 0, 0, 0, {}
+    for _, a in ipairs(safe(function() return FindAllOf("BP_PrefabSpawner_C") end, nil) or {}) do
+        local k = BD.here(a) and BD.PF.key(a)
+        if k then
+            here[k] = a
+            if k >= 500 and not BD.PF.spCls then BD.PF.spCls = a:GetClass() end
+        end
+    end
+    for k, a in pairs(here) do
+        if not want[k] and (k < 500 or a["Spawned?"]) then
+            local p = BD.PF.find(k)
+            if p then BD.PF.clean(p); pcall(function() p:K2_DestroyActor() end); gone = gone + 1 end
+            BD.PF.unmark(a)
+            BD.PF.have[k] = nil
+            if k < 500 then pcall(function() a:K2_DestroyActor() end) else a["Spawned?"] = false end
+        end
+    end
+    for k in pairs(want) do
+        local p = BD.PF.find(k)
+        if p then kept = kept + 1
+        else
+            local ok, e
+            if here[k] and k >= 500 then ok, e = pcall(function() here[k]:SpawnRandomEvent(); return "made" end)
+            else ok, e = pcall(BD.PF.make, k) end
+            if ok and e == "made" then made = made + 1 else fail[#fail + 1] = k .. " " .. tostring(e):sub(1, 60) end
+        end
+    end
+    local function tidy() local n = 0; for k in pairs(want) do local p = BD.PF.find(k); if p then n = n + BD.PF.clean(p) end end; return n end
+    gameDelay(2500, function() local n = tidy(); if n > 0 then log(("PF: %d of my own copies of the host's camp things removed"):format(n)) end end)
+    if gone + made + #fail > 0 then log(("PF: camps like the host's: %d made, %d removed, %d were right%s"):format(made, gone, kept, #fail > 0 and ", failed: " .. table.concat(fail, "; ") or "")) end
+end
+BD.PF.told = function(v)
+    if v < 900000 then
+        if not BD.PF.rx[v] then BD.PF.rx[v] = true; BD.PF.rxN = BD.PF.rxN + 1 end
+        return
+    end
+    local l, n = BD.PF.rx, BD.PF.rxN
+    BD.PF.rx, BD.PF.rxN = {}, 0
+    if n ~= v - 900000 then return end   -- not complete, the next one will be
+    BD.PF.want = l
+    -- not before this machine's own spots have rolled
+    gameDelay(BD.PF.t0 and math.max(20, math.floor((8 - (os.clock() - BD.PF.t0)) * 1000)) or 8000, function() local ok, e = pcall(BD.PF.apply); if not ok then log("PF: " .. tostring(e):sub(1, 200)) end end)
+end
+BD.PF.hostTick = function()
+    if not (dnIsHost() and PK.on and next(PK.idx or {})) then return end
+    local l = {}
+    for _, a in ipairs(safe(function() return FindAllOf("BP_PrefabSpawner_C") end, nil) or {}) do
+        local k = BD.here(a) and BD.PF.key(a)
+        if k and (k < 500 or a["Spawned?"]) then l[#l + 1] = k end
+    end
+    table.sort(l)
+    local sig = table.concat(l, " ")
+    for body, e in pairs(PK.idx) do
+        local s = BD.PF.sent[body] or { n = 0 }
+        BD.PF.sent[body] = s
+        s.n = s.n + 1
+        if dnValid(e.p) and (s.sig ~= sig or s.n % 6 == 0) then
+            if s.sig ~= sig then log(("PF: %d camps and events sent to a joiner"):format(#l)) end
+            for _, k in ipairs(l) do pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.PF.K * 1000000 + k)) end) end
+            pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.PF.K * 1000000 + 900000 + #l)) end)
+            s.sig = sig
+        end
+    end
+end
+gameLoop(5000, function() if worldSettled() then pcall(BD.PF.hostTick) end end)
 -- A joiner's game picks the arm pose for a weapon the moment the key is
 -- pressed, but the host's answer that the weapon is in the hand comes a round
 -- trip later. So over a real connection the pose was always one step behind:
@@ -7262,6 +7451,7 @@ PK.hook = function()
         if k == BD.TH.K then pcall(BD.TH.gotValue, n - k * 1000000) end
         if k == PK.LVK then pcall(PK.gotLevelXP, me, n - k * 1000000) end
         if k == PK.KXK then pcall(PK.gotLevelXP, me, (n - k * 1000000) / 100, "a kill") end
+        if k == BD.PF.K then pcall(BD.PF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == BD.INF.K then pcall(BD.INF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == PK.HIDK then PK.hostId = math.floor(n - k * 1000000 + 0.5) end
         if k == BD.VK then
@@ -7443,7 +7633,7 @@ end
 PK.LVF = { "CurrentLevel", "CurrentMaxXP", "CurrentXP" }
 PK.progPath = function() return PK.dir() .. "\\sdmp_progress_" .. tostring(PK.hostId) .. ".txt" end
 PK.progRead = function()
-    local f = io.open(PK.progPath(), "r")
+    local f = io.open(PK.progPath(), "r") or io.open(PK.progPath() .. ".tmp", "r")
     if not f then return nil end
     local m, n = {}, 0
     for line in f:lines() do
@@ -7460,7 +7650,7 @@ PK.progTick = function()
     local lc = dnValid(me) and className(me) == "BP_PlayerCharacter_C" and safe(function() return pc.LevellingComponent end, nil)
     if not (lc and dnValid(lc)) then return end
     if PK.progFor ~= lc:GetAddress() then   -- a new connection: wait for this host's number
-        PK.progFor, PK.progOn, PK.hostId = lc:GetAddress(), false, nil
+        PK.progFor, PK.progOn, PK.hostId, PK.progTop = lc:GetAddress(), false, nil, nil
         return
     end
     local ps, tt = PK.compOf(pc, "PassiveSkillsComponent_C"), PK.compOf(pc, "TechTreeComponent_C")
@@ -7486,11 +7676,23 @@ PK.progTick = function()
         for _, k in ipairs({ "SkillPoints", "CurrentPoints" }) do
             if tonumber(m[k]) then pcall(function() tt[k] = math.floor(tonumber(m[k])) end) end
         end
+        PK.progTop = { lv = tonumber(m.CurrentLevel), xp = tonumber(m.CurrentXP) or 0 }
         pcall(function() lc:LoadComponent() end)   -- shows them on the HUD
         PK.progLast = nil
         log(("PERK: got my co-op level back: level %s, %.0f XP, %d skill(s) unlocked again"):format(tostring(lc.CurrentLevel), lc.CurrentXP, un))
         return
     end
+    -- A level only ever goes up. If it's lower than what was kept, the game put
+    -- its own save's level over it (seen: 13 became 1, and that was saved): put
+    -- the kept one back instead of saving the low one.
+    local lv, xp, top = tonumber(lc.CurrentLevel) or 0, tonumber(lc.CurrentXP) or 0, PK.progTop
+    if top and (lv < top.lv or (lv == top.lv and xp < top.xp - 0.5)) then
+        PK.progBack = (PK.progBack or 0) + 1
+        if PK.progBack <= 10 then log(("PERK: my level dropped from %d (%.0f XP) to %d (%.0f XP) - putting it back"):format(top.lv, top.xp, lv, xp)) end
+        PK.progOn = false
+        return
+    end
+    PK.progTop = { lv = lv, xp = xp }
     local out = {}
     for _, k in ipairs(PK.LVF) do out[#out + 1] = k .. "=" .. tostring(lc[k]) end
     for _, fd in ipairs(fields) do out[#out + 1] = "p." .. fd.n .. "=" .. tostring(ps[fd.n]) end
@@ -7500,8 +7702,10 @@ PK.progTick = function()
     for _, k in ipairs({ "SkillPoints", "CurrentPoints" }) do out[#out + 1] = k .. "=" .. tostring(tt[k]) end
     local txt = table.concat(out, "\n") .. "\n"
     if txt == PK.progLast then return end
-    local f = io.open(PK.progPath(), "w")
-    if f then f:write(txt); f:close(); PK.progLast = txt end
+    -- a game that dies while writing must not leave an empty file behind
+    local path = PK.progPath()
+    local f = io.open(path .. ".tmp", "w")
+    if f then f:write(txt); f:close(); os.remove(path); os.rename(path .. ".tmp", path); PK.progLast = txt end
 end
 gameLoop(4000, function() pcall(PK.sendHostId); local ok, e = pcall(PK.progTick); if not ok and not PK.progErr then PK.progErr = true; log("PERK: " .. tostring(e):sub(1, 200)) end end)
 
