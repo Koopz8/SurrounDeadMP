@@ -1830,4 +1830,6 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   script (close, 140/200/400 m from the friend, a tight crowd) and 7 with a real baseball bat,
   every body was there for the friend, also minutes later.
 - **Flashlight:** fixed in 0.1.22 (`BD.LT`).
-- Suite with the wrecked car fix (2026-12-26, 1528fcd): 15 of 15 on the first run. Not released yet.
+- Suite with the wrecked car fix (2026-12-26, 1528fcd): 15 of 15 on the first run.
+- Released 2026-12-26 as 0.1.23-beta on Nexus (md5 0cc085e3..., 0.1.22 archived) and in
+  #surroundead-releases with the ping, on Mason's go.
