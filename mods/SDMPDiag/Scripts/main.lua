@@ -5220,7 +5220,32 @@ BD.OWN.picks = function()
     end
     return BD.OWN.n or 0
 end
+-- The map asks "is a GPS equipped" the same way, so a joiner's map never
+-- showed where they are and they couldn't put markers on it.
+BD.OWN.gps = function()
+    local t = os.clock()
+    if BD.OWN.gpsAt and t - BD.OWN.gpsAt < 0.5 then return BD.OWN.gpsOn end
+    BD.OWN.gpsAt, BD.OWN.gpsOn = t, false
+    local me = safe(function() return dnLocalPC().Pawn end, nil)
+    for _, w in ipairs(dnValid(me) and safe(function() return FindAllOf("JSI_Slot_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w.ContainerMother:GetFName():ToString() end, "") == "CGPS"
+           and dnValid(safe(function() return w.JigDataAsset end, nil)) and not BD.oldSlot(me, w) then BD.OWN.gpsOn = true; break end
+    end
+    return BD.OWN.gpsOn
+end
 BD.OWN.hook = function()
+    if not BD.OWN.gpsOk and dnValid(StaticFindObject("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:IsGPSEquipped?")) then
+        BD.OWN.gpsOk = true
+        local ok, err = pcall(RegisterHook, "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:IsGPSEquipped?", function(ctx, on)
+            if dnIsHost() then return end
+            pcall(function()
+                if on:get() == true or not BD.OWN.gps() then return end
+                on:set(true)
+                if not BD.OWN.gpsLog then BD.OWN.gpsLog = true; log("OWN: told the map that a GPS is equipped") end
+            end)
+        end)
+        log("OWN: GPS hook -> " .. tostring(ok) .. " " .. tostring(err or ""):sub(1, 100))
+    end
     if not BD.OWN.uiOk and dnValid(StaticFindObject(BD.OWN.ui .. "GetLockpickAmount")) then
         BD.OWN.uiOk = true
         local ok, err = pcall(RegisterHook, BD.OWN.ui .. "GetLockpickAmount", function(ctx, num)
