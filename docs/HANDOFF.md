@@ -1741,8 +1741,14 @@ the game (a test mistake, seen once): load it and check `dnValid` first.
 while Steam installed a game (half the frames), and in `apart` the game's main menu
 never loaded on the host (17 actors, no `MenuWidget_C`, two reloads didn't help;
 also seen Dec 18 and 20). Both passed when run again.
-With `QP.prune` added: `quest`, `persist`, `downed` passed. `walk` failed twice at
-half the frame rate while OpenBloodMoney and a RoMMO test job ran on the same PC
-(129 frames and a bare pass without the change in between). The change costs 0.1 ms
-per call, and the host's frame rate was the same with it on and off. Check for
-other games and test jobs before trusting `walk`.
+With `QP.prune` added: `quest`, `persist`, `downed` passed; the other tests last ran
+before it. `walk` FAILED 4 of 4 (10-45% put back) and passed 2 of 2 without it, all
+while a RoMMO test job and partly OpenBloodMoney loaded the same PC (84% CPU). In one
+session with `QP.prune` switched on and off: 36 walks, setbacks in 4 of 18 on and
+2 of 18 off (11 steps against 8), so no clear difference; 0.1 ms a call.
+**To do:** `walk` again on a quiet PC.
+
+- Released 2026-12-25 as 0.1.21-beta on Nexus (0.1.20 archived) and in
+  #surroundead-releases with the ping, on Mason's go. The first 0.1.21 upload lacked
+  `QP.prune` (md5 9d7ef666..., no downloads) and was replaced under the same version
+  number (md5 588920c9...) before the Discord post.
