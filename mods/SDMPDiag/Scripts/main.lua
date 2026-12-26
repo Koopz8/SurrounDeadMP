@@ -4191,6 +4191,21 @@ end
 -- so joiners never get to click it: take it down, say what's happening, and
 -- when the host hands us a fresh body, set input and HUD up again.
 local RS = { pawn = nil, msgAt = -99, t = 0 }
+-- The old body's HUD and inventory stay on screen. An inventory that was open
+-- could never be closed again: Tab only reaches the new body's.
+RS.oldUI = function(me)
+    if not dnValid(me) then return end
+    local jig = safe(function() return me.BP_JigMultiplayer end, nil)
+    local keep = { BP_Ingame_C = safe(function() return me.InGameUI end, nil), BP_Inventory_C = dnValid(jig) and safe(function() return jig.InventoryWidgetRef end, nil) or nil }
+    local n = 0
+    for _, cls in ipairs({ "BP_Ingame_C", "BP_Inventory_C" }) do
+        local k = dnValid(keep[cls]) and keep[cls]:GetAddress()
+        for _, w in ipairs((k or cls == "BP_Inventory_C") and safe(function() return FindAllOf(cls) end, nil) or {}) do
+            if dnValid(w) and w:GetAddress() ~= k and safe(function() return w:IsInViewport() end, false) and pcall(function() w:RemoveFromParent() end) then n = n + 1 end
+        end
+    end
+    if n > 0 then log("RS: took the old body's HUD off the screen (" .. n .. ")") end
+end
 local function joinerRespawnSweep()
     RS.t = RS.t + 0.25
     for _, cls in ipairs({ "RespawnScreen_C", "ScreenPermadeath_C" }) do
@@ -4216,6 +4231,7 @@ local function joinerRespawnSweep()
         pcall(function() pc.bShowMouseCursor = false end)
         pcall(fixInput2)
         pcall(buildUI)
+        for _, t in ipairs({ 200, 1500, 5000 }) do gameDelay(t, function() pcall(RS.oldUI, me) end) end
         gameDelay(1500, function() pcall(dnNotify, "You're back - next to your partner", me) end)
         -- the new HUD says level 1 until the next level-up: show the real one
         gameDelay(3000, function()
