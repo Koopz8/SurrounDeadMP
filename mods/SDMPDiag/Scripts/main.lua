@@ -5012,6 +5012,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.MHIT then gameDelay(1, function() local ok, e = pcall(BD.WS.meleeRx, who, u); if not ok then log("WPN: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.INF.TAG then gameDelay(1, function() local ok, e = pcall(BD.INF.rx, who, u); if not ok then log("INF: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
+    if u.A == BD.LT.TAG then pcall(BD.LT.told, who, u); return end
     if u.A == BD.CR.TAG then gameDelay(50, function() local ok, e = pcall(BD.CR.redo, who); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
@@ -5726,6 +5727,10 @@ BD.gearTick = function()
     end
 end
 gameLoop(1000, function() pcall(BD.gearTick) end)
+gameLoop(150, function()
+    local ok, err = pcall(BD.LT.tick)
+    if not ok and not BD.LT.err then BD.LT.err = true; log("LT: " .. tostring(err):sub(1, 200)) end
+end)
 -- A joiner's weapons. Two things are wrong with them:
 -- * The joiner's own copy of the weapon in their hand keeps its collision (the
 --   host's copies have it off), so the game's wall check finds the gun itself
@@ -6880,6 +6885,155 @@ BD.twinSweep = function()
             end
         end
     end
+end
+-- Flashlights and gun lights. Before a light comes on the game looks for a
+-- charged battery in it, and only the host knows what is inside items: on a
+-- joiner's machine every light, their own and everyone else's, was switched on
+-- but stayed dark. And the host looks for a joiner's gun light battery in the
+-- host's own pockets, so that one was dark for the host as well.
+-- The host works out how bright each player's lights really are and puts that in
+-- the scale of the player's flashlight part: the game sends it to everyone and
+-- a light's scale does nothing to the light itself. (X = flashlight brightness,
+-- Y = its reach, Z = gun light brightness, each / 1000, plus 1.)
+BD.LT = { TAG = 0x53444C54, want = {}, atts = {}, pawns = {}, onTag = {}, hooked = {}, n = 0, DRAIN = 0.125,
+    CLS = { "BP_TacticalLightLocalAttachment", "BP_SmallTacticalLightLocalAttachment", "BP_TacticalLaserLightComboLocalAttachment" },
+    ON = 150000 }
+BD.LT.gunOwner = function(att)
+    local gun = safe(function() return att:GetAttachParentActor() end, nil)
+    if not dnValid(gun) then return nil end
+    local o = safe(function() return gun:GetOwner() end, nil)
+    if not dnValid(o) or className(o) ~= "BP_PlayerCharacter_C" then o = safe(function() return gun:GetAttachParentActor() end, nil) end
+    if dnValid(o) and className(o) == "BP_PlayerCharacter_C" then return o, gun end
+    return nil
+end
+BD.LT.tagOf = function(att) return safe(function() return att.ActivateState.TagName:ToString() end, "None") end
+-- which of an attachment's states have the light on: seen when the game switches it
+BD.LT.hook = function()
+    for _, cn in ipairs(BD.LT.CLS) do
+        local base = "/Game/Inventory/Items/LocalAttachments/Tactical/" .. cn .. "." .. cn .. "_C:"
+        if not BD.LT.hooked[cn] and dnValid(StaticFindObject(base .. "Event_Battery")) then
+            BD.LT.hooked[cn] = true
+            local ok, err = pcall(function()
+                RegisterHook(base .. "Event_Battery", function(ctx, on)
+                    if safe(function() return on:get() end, false) == true then BD.LT.lit = safe(function() return ctx:get():GetAddress() end, 0) end
+                end)
+                RegisterHook(base .. "Jig_SetAttachmentActiveState", function(ctx, tag)
+                    local a = safe(function() return ctx:get():GetAddress() end, 1)
+                    local t = safe(function() return tag:get().TagName:ToString() end, nil)
+                    if t then BD.LT.onTag[cn .. t] = (BD.LT.lit == a) end
+                    BD.LT.lit = nil
+                end)
+            end)
+            log(("LT: gun light hooks on %s -> %s %s"):format(cn, tostring(ok), ok and "" or tostring(err):sub(1, 120)))
+        end
+    end
+end
+BD.LT.isOn = function(l) return BD.LT.onTag[l.cn .. BD.LT.tagOf(l.a)] == true end
+BD.LT.find = function()
+    local atts, pawns = {}, {}
+    for _, cn in ipairs(BD.LT.CLS) do
+        for _, a in ipairs(safe(function() return FindAllOf(cn .. "_C") end, nil) or {}) do
+            if BD.here(a) and dnValid(safe(function() return a.SpotLight end, nil)) then
+                local o = BD.LT.gunOwner(a)
+                if o then atts[#atts + 1] = { a = a, cn = cn, o = o, oa = o:GetAddress(), id = bdGuid(safe(function() return a.AttachmentUID end, nil) or {}).A } end
+            end
+        end
+    end
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        if BD.here(p) and dnValid(safe(function() return p.Flashlight end, nil)) then pawns[#pawns + 1] = p end
+    end
+    BD.LT.atts, BD.LT.pawns = atts, pawns
+end
+-- host: a joiner switched a gun light
+BD.LT.told = function(who, u)
+    local k = who:GetAddress()
+    BD.LT.want[k] = BD.LT.want[k] or {}
+    BD.LT.want[k][u.C] = u.B == 1 or nil
+    log(("LT: a joiner's gun light is %s"):format(u.B == 1 and "on" or "off"))
+end
+BD.LT.set = function(light, i, r)
+    if math.abs((tonumber(safe(function() return light.Intensity end, 0)) or 0) - i) > 1 then pcall(function() light:SetIntensity(i) end) end
+    if r and r > 0 and math.abs((tonumber(safe(function() return light.AttenuationRadius end, 0)) or 0) - r) > 1 then pcall(function() light:SetAttenuationRadius(r) end) end
+end
+BD.LT.host = function(slow)
+    local gun = {}
+    for _, l in ipairs(BD.LT.atts) do
+        if dnValid(l.a) and dnValid(l.o) then
+            local i = 0
+            if safe(function() return l.o:IsLocallyControlled() end, true) then
+                i = tonumber(safe(function() return l.a.SpotLight.Intensity end, 0)) or 0
+            elseif BD.LT.want[l.oa] and BD.LT.want[l.oa][l.id] then
+                if slow or l.charged == nil then
+                    local good, val, ok2, left = {}, {}, {}, {}
+                    local jig, uid = l.o.BP_JigMultiplayer, l.a.AttachmentUID
+                    pcall(function() l.a.BatteryComponent:CheckBatteryLevel(jig, uid, good, val) end)
+                    l.charged = good["Battery?"] == true and (tonumber(val.Value) or 0) > 0
+                    if l.charged and slow then pcall(function() l.a.BatteryComponent:UseBattery(jig, uid, BD.LT.DRAIN, left, ok2) end) end
+                end
+                i = l.charged and BD.LT.ON or 0
+                BD.LT.set(l.a.SpotLight, i)
+            else
+                BD.LT.set(l.a.SpotLight, 0)
+            end
+            gun[l.oa] = math.max(gun[l.oa] or 0, i)
+        end
+    end
+    for _, p in ipairs(BD.LT.pawns) do
+        if dnValid(p) and dnValid(p.Flashlight) then
+            local f = p.Flashlight
+            local on = safe(function() return p["FlashlightOn?"] end, false) == true
+            local x = 1 + (on and (tonumber(f.Intensity) or 0) or 0) / 1000
+            local y = 1 + (on and (tonumber(f.AttenuationRadius) or 0) or 0) / 1000
+            local z = 1 + (gun[p:GetAddress()] or 0) / 1000
+            local c = f.RelativeScale3D
+            if math.abs(c.X - x) + math.abs(c.Y - y) + math.abs(c.Z - z) > 0.01 then
+                f:SetRelativeScale3D({ X = x, Y = y, Z = z })
+            end
+        end
+    end
+end
+BD.LT.joiner = function(slow)
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    local mine, gun = me:GetAddress(), {}
+    for _, p in ipairs(BD.LT.pawns) do
+        if dnValid(p) and dnValid(p.Flashlight) then
+            local f = p.Flashlight
+            local c = f.RelativeScale3D
+            local i = math.max(0, (c.X - 1) * 1000)
+            -- off is instant, the host's word can be a moment old
+            if safe(function() return p["FlashlightOn?"] end, false) ~= true then i = 0 end
+            BD.LT.set(f, i, (c.Y - 1) * 1000)
+            gun[p:GetAddress()] = math.max(0, (c.Z - 1) * 1000)
+        end
+    end
+    BD.LT.said = BD.LT.said or {}
+    for _, l in ipairs(BD.LT.atts) do
+        if dnValid(l.a) and dnValid(l.o) then
+            local on = BD.LT.isOn(l)
+            if l.oa == mine and (BD.LT.said[l.id] or false) ~= on then
+                BD.LT.said[l.id] = on
+                bdForward(me, me.BP_JigMultiplayer, { A = BD.LT.TAG, B = on and 1 or 0, C = l.id, D = 0 })
+            end
+            BD.LT.set(l.a.SpotLight, on and gun[l.oa] or 0)
+        end
+    end
+end
+BD.LT.tick = function()
+    local host = dnIsHost()
+    if host and not dnCoop() then return end
+    BD.LT.n = BD.LT.n + 1
+    local slow = BD.LT.n % 7 == 0
+    if slow or BD.LT.n == 1 then
+        -- attachments keep what we know about them between looks
+        local old = {}
+        for _, l in ipairs(BD.LT.atts) do old[l.oa .. "/" .. l.id] = l.charged end
+        BD.LT.hook()
+        BD.LT.find()
+        for _, l in ipairs(BD.LT.atts) do l.charged = old[l.oa .. "/" .. l.id] end
+    end
+    if host then BD.LT.host(slow) else BD.LT.joiner(slow) end
 end
 BD.laRun = function()
     local q = BD.la.q
