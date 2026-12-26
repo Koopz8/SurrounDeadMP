@@ -5,6 +5,17 @@
 local SDMP_VERSION = "0.1.21-beta"
 
 local UEHelpers = require("UEHelpers")
+-- LoadAsset wants "/Game/X/Name.Name": with only the package it does nothing and
+-- says nothing. Half the calls below left the second half out.
+do
+    local load = LoadAsset
+    if type(load) == "function" then
+        LoadAsset = function(path)
+            if type(path) == "string" and not path:find("%.") then path = path .. "." .. (path:match("([^/]+)$") or "") end
+            return load(path)
+        end
+    end
+end
 -- GetPlayerController searches every object in the game, and GetWorld goes
 -- through it. The mod asks dozens of times a second (~0.5 ms each, twice that
 -- on a slow PC), so keep the answer for 50 ms.
@@ -6210,7 +6221,7 @@ BD.PF.grab = function()
     if dnIsHost() then return end
     local w = UEHelpers.GetWorld()
     w = dnValid(w) and w:GetAddress() or nil
-    if w ~= BD.PF.world then BD.PF.world, BD.PF.t0, BD.PF.have, BD.PF.rx, BD.PF.rxN = w, nil, {}, {}, 0 end
+    if w ~= BD.PF.world then BD.PF.world, BD.PF.t0, BD.PF.have, BD.PF.rx, BD.PF.rxN, BD.PF.bad = w, nil, {}, {}, 0, {} end
     if BD.PF.t0 and os.clock() - BD.PF.t0 > 20 then return end
     local n, late = 0, 0
     for _, a in ipairs(safe(function() return FindAllOf("BP_PrefabSpawner_C") end, nil) or {}) do
@@ -6232,7 +6243,9 @@ gameLoop(200, function() pcall(BD.PF.grab) end)
 BD.PF.find = function(k)   -- the camp standing on spot k here
     local d = BD.PF.id[k]
     if dnValid(BD.PF.have[k]) and BD.here(BD.PF.have[k]) then return BD.PF.have[k] end
-    for _, p in ipairs(d and d.cls and safe(function() return FindAllOf(d.cls:match("([%w_]+)$")) end, nil) or {}) do
+    -- a class that isn't loaded has no camps, and searching for one takes ~70 ms
+    if not (d and d.cls and dnValid(StaticFindObject(d.cls))) then return end
+    for _, p in ipairs(safe(function() return FindAllOf(d.cls:match("([%w_]+)$")) end, nil) or {}) do
         if BD.here(p) then
             local l = p:K2_GetActorLocation()
             if (l.X - d.x)^2 + (l.Y - d.y)^2 < 1000^2 then BD.PF.have[k] = p; return p end
@@ -6303,20 +6316,34 @@ BD.PF.apply = function()
             if k < 500 then pcall(function() a:K2_DestroyActor() end) else a["Spawned?"] = false end
         end
     end
+    -- the missing ones one after the other: all at once froze the game for a second
+    local todo = {}
     for k in pairs(want) do
-        local p = k < 1000 and BD.PF.find(k)
         if k >= 1000 then   -- an explored place, for placeTick
-        elseif p then kept = kept + 1
-        else
-            local ok, e
-            if here[k] and k >= 500 then ok, e = pcall(function() here[k]:SpawnRandomEvent(); return "made" end)
-            else ok, e = pcall(BD.PF.make, k) end
-            if ok and e == "made" then made = made + 1 else fail[#fail + 1] = k .. " " .. tostring(e):sub(1, 60) end
-        end
+        elseif BD.PF.find(k) then kept = kept + 1
+        else todo[#todo + 1] = k end
     end
-    local function tidy() local n = 0; for k in pairs(want) do local p = k < 1000 and BD.PF.find(k); if p then n = n + BD.PF.clean(p) end end; return n end
-    gameDelay(2500, function() local n = tidy(); if n > 0 then log(("PF: %d of my own copies of the host's camp things removed"):format(n)) end end)
-    if gone + made + #fail > 0 then log(("PF: camps like the host's: %d made, %d removed, %d were right%s"):format(made, gone, kept, #fail > 0 and ", failed: " .. table.concat(fail, "; ") or "")) end
+    BD.PF.run = (BD.PF.run or 0) + 1
+    local run, tidy = BD.PF.run, nil
+    local function finish()
+        gameDelay(2500, function() if BD.PF.run ~= run then return end local n = tidy(); if n > 0 then log(("PF: %d of my own copies of the host's camp things removed"):format(n)) end end)
+        if gone + made + #fail > 0 then log(("PF: camps like the host's: %d made, %d removed, %d were right%s"):format(made, gone, kept, #fail > 0 and ", failed: " .. table.concat(fail, "; ") or "")) end
+    end
+    local function step(i)
+        if BD.PF.run ~= run or not worldSettled() then return end
+        local k = todo[i]
+        if not k then return finish() end
+        BD.PF.bad = BD.PF.bad or {}
+        if (BD.PF.bad[k] or 0) < 3 then
+            local ok, e
+            if BD.here(here[k]) and k >= 500 then ok, e = pcall(function() here[k]:SpawnRandomEvent(); return "made" end)
+            else ok, e = pcall(BD.PF.make, k) end
+            if ok and e == "made" then made = made + 1 else BD.PF.bad[k] = (BD.PF.bad[k] or 0) + 1; fail[#fail + 1] = k .. " " .. tostring(e):sub(1, 60) end
+        end
+        gameDelay(250, function() step(i + 1) end)
+    end
+    tidy = function() local n = 0; for k in pairs(want) do local p = k < 1000 and BD.PF.find(k); if p then n = n + BD.PF.clean(p) end end; return n end
+    step(1)
 end
 -- Joiner: the map's towns, farms and so on. Only the host's game puts them on
 -- the map (190 there, none here); the places themselves can do it here too, a
