@@ -1833,3 +1833,36 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
 - Suite with the wrecked car fix (2026-12-26, 1528fcd): 15 of 15 on the first run.
 - Released 2026-12-26 as 0.1.23-beta on Nexus (md5 0cc085e3..., 0.1.22 archived) and in
   #surroundead-releases with the ping, on Mason's go.
+
+## 0.1.24 work: HoldShiftMike and ShariDC's reports (2026-12-26)
+
+- **The joiner's own copies (chests, truck):** a joiner's game loads their own save's world
+  first, so when they have pressed save in co-op (which wrote the host's world over their own
+  save), every built thing and car is there twice: own (Role 3) in the host's (Role 1).
+  - Chests: which one F reached depended on where they stood. The own one's numbers
+    only match the host's by luck, else nothing opens. `PJ.OWN` removes own built things after
+    joining, keeps the joiner's own save files in memory and puts them back after a save in co-op.
+  - Truck invisible until bumped: the two cars pushed each other apart in the 2-4 s before
+    `BD.vehGhosts` hid ours, up to 260 m, and a parked car sends no new position.
+    `BD.vehPark` puts parked cars back where the host has them and stops them (without
+    stopping they fly off again).
+- **Lost level and skills:** after a host crash and a rejoin without restarting the game the
+  skill tree was missing. Made again with AssignTechTree (`PK.progTick`). Putting back skills
+  that vanish is not tested with a real unlocked skill.
+- **Items doubled or lost against the chests:** the joiner's items and the world were saved at
+  different moments. `PJ.W`: each world save also keeps the joiner as they were
+  (Saved\sdmp_world_<id>_<slot>), and a freshly loaded world gives them that one. Seen: saved
+  with 14 items, newer save 18, came back with 14. The replaced one is kept as *_before.
+- **Files that must survive an update** are in %LOCALAPPDATA%\SurrounDead\Saved (`CS.keepPath`).
+- **Repair kit** (`BD.RP`), **binoculars** (`BD.BN`), **"bottle filled" note** (`BD.NT`): all
+  ran only on the joiner's or only on the host's machine.
+- **Jukebox and radios:** the window opened on both screens; the host's is closed with
+  ToggleRadioUI(true) (`SL.radioRan`). A jukebox needs power, or F does nothing.
+- **Wallet and money doubled on the joiner's screen:** NOT recreated (drags, ctrl+click, four
+  ctrl+clicks in 0.2 s, fake crate). Their host log has three "LA: 1 ... refused" retries around
+  15:47, maybe related. `BD.GH`: the joiner asks the host about each item (4 per 2 s, every
+  60 s) and takes off what the host lacks twice in a row, about 10 s. A made-up ghost went,
+  no real item did. Look for "GH:" in the next logs.
+- Fridges only show food and drink: rags in a fridge are invisible for the host too.
+- Test tools: sdmp.ps1 clears the test joiner's sdmp_world_* before each test.
+- Suite with all of this (2026-12-26): 15 of 15 on the first run, no "GH:" removals in it.

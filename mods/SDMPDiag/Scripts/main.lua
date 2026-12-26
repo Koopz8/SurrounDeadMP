@@ -3396,6 +3396,37 @@ end
 -- (MARK: any name the game doesn't know works like None, and tells the joiner's
 -- mod that this is the host's word and not the joiner's own equip code.)
 local CS = { known = {}, due = {}, err = false, MARK = "SDMPHost" }
+-- Files that must outlive the mod's folder: what a joiner had, their level and
+-- skills, the host's number and the party's quests. They used to sit next to
+-- the mod, so updating by deleting the old ue4ss folder would lose them. They're in the game's own Saved folder now; a
+-- file still in the old place is copied over the first time it's asked for.
+CS.kept = {}
+CS.keepPath = function(name)
+    if CS.kept[name] then return CS.kept[name] end
+    local src = debug.getinfo(1, "S").source or ""
+    local old = (src:match("^@(.*)[/\\]Scripts[/\\]main%.lua$") or "ue4ss/Mods/SDMPDiag") .. "\\" .. name
+    local la = os.getenv("LOCALAPPDATA")
+    if not la then return old end
+    local new = la .. "\\SurrounDead\\Saved\\" .. name
+    local f = io.open(new, "r")
+    if f then f:close(); CS.kept[name] = new; return new end
+    local o = io.open(old, "r")
+    local txt = o and o:read("a")
+    if o then o:close() end
+    if txt then
+        f = io.open(new, "w")
+        if not f then return old end
+        f:write(txt); f:close()
+        log("KEEP: moved " .. name .. " to the game's Saved folder")
+    else
+        -- nothing yet: see if the folder can be written to, leave no empty file
+        f = io.open(new .. ".tmp", "w")
+        if not f then return old end
+        f:close(); os.remove(new .. ".tmp")
+    end
+    CS.kept[name] = new
+    return new
+end
 local CS_SLOTS = { "Torso", "Biceps", "LowerThighs", "Clothing_Feet", "Clothing_Legs", "Clothing_Torso", "head",
                    "Clothing_Gloves", "Arms", "Feet", "LowerLegs", "Legs", "Hands", "Clothing_Armor" }
 local function clothingResend(why, only)
@@ -3743,10 +3774,7 @@ local QP = { t = 0, seen = {} }
 CS.QP = QP
 QP.PARTY_CLS = "/Script/Narrative.NarrativePartyComponent"
 QP.FILE = "sdmp_party_quests.txt"
-local function qpPath()
-    local src = debug.getinfo(1, "S").source or ""
-    return (src:match("^@(.*)[/\\]Scripts[/\\]main%.lua$") or "ue4ss/Mods/SDMPDiag") .. "\\" .. QP.FILE
-end
+local function qpPath() return CS.keepPath(QP.FILE) end
 -- callers whose quests belong to everyone; dialogue (traders, quest givers,
 -- the character's own interact) stays personal
 -- quest sources: their new quests belong to everyone (host only). Dialogue
@@ -5125,6 +5153,8 @@ BD.receive = function(jig, payload)
     if u.A == BD.MHIT then gameDelay(1, function() local ok, e = pcall(BD.WS.meleeRx, who, u); if not ok then log("WPN: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.INF.TAG then gameDelay(1, function() local ok, e = pcall(BD.INF.rx, who, u); if not ok then log("INF: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
+    if u.A == BD.GH.TAG then gameDelay(1, function() local ok, e = pcall(BD.GH.rx, who, u); if not ok then log("GH: " .. tostring(e):sub(1, 150)) end end); return end
+    if u.A == BD.RP.TAG then gameDelay(1, function() local ok, e = pcall(BD.RP.rx, who, u); if not ok then log("RP: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SC.TAG then gameDelay(1, function() local ok, e = pcall(BD.SC.rx, who, u); if not ok then log("SC: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.LT.TAG then pcall(BD.LT.told, who, u); return end
     if u.A == BD.CR.TAG then gameDelay(50, function() local ok, e = pcall(BD.CR.redo, who); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
@@ -5604,6 +5634,7 @@ BD.addedFor = function(jig, da, n)
     if not dnIsHost() or not (dnValid(jig) and dnValid(da)) then return end
     local who = safe(function() return jig:GetOwner() end, nil)
     if not dnValid(who) or className(who) ~= "BP_PlayerCharacter_C" or safe(function() return who:IsLocallyControlled() end, true) then return end
+    gameDelay(60, function() local ok, e = pcall(BD.NT.pass, who); if not ok then log("NT: " .. tostring(e):sub(1, 200)) end end)
     local me = safe(function() return dnLocalPC().Pawn:K2_GetActorLocation() end, nil)
     if not me then return end
     local want, best, bd = da:GetAddress(), nil, 400 * 400
@@ -5625,6 +5656,207 @@ BD.addedFor = function(jig, da, n)
     log(("PJ: a joiner's %s x%d landed at the host's feet, moved it to them -> %s"):format(name, n, tostring(got)))
 end
 BD.addTook = {}
+-- "'Water Bottle' filled" for a joiner's bottle came up on the host's screen:
+-- the well shows it to player 0. Take it off there and send its words along.
+BD.NT = { TYPE = "SDMPNote", ICON = "T_WaterJug_256x256", MSG = "Message_6_EED8ECA340EFC5752E4CA6B7B32FABBE", PIC = "Icon_10_3D6D915A4220ED87F516EA92332632BD" }
+BD.NT.pass = function(who)
+    local pc = dnValid(who) and safe(function() return who.Controller end, nil)
+    if not dnValid(pc) then return end
+    local best, bn, txt, pic
+    for _, w in ipairs(safe(function() return FindAllOf("NotficationUI_C") end, nil) or {}) do
+        if dnValid(w) and dnValid(safe(function() return w:GetParent() end, nil)) then
+            local d = w.NotificationDetailsStruct
+            local i = safe(function() return d[BD.NT.PIC] end, nil)
+            if dnValid(i) and i:GetFName():ToString() == BD.NT.ICON then
+                local n = tonumber(w:GetFName():ToString():match("_(%d+)$")) or 0
+                -- names count down: the lowest is the newest
+                if not bn or n < bn then best, bn, txt, pic = w, n, d[BD.NT.MSG]:ToString(), bdPath(i) end
+            end
+        end
+    end
+    if not best then return end
+    pcall(function() best:RemoveFromParent() end)
+    local ok, e = pcall(function() pc:ClientMessage(pic .. "|" .. txt, FName(BD.NT.TYPE), 0.0) end)
+    log(("NT: '%s' was the joiner's, passed it on -> %s %s"):format(txt, tostring(ok), ok and "" or tostring(e):sub(1, 120)))
+end
+BD.NT.hook = function()
+    if BD.NT.on then return end
+    BD.NT.on = true
+    local ok, err = pcall(RegisterHook, "/Script/Engine.PlayerController:ClientMessage", function(ctx, str, typ)
+        pcall(function()
+            if dnIsHost() then return end
+            local ty = typ:get():ToString()
+            if ty == BD.GH.TYPE then
+                local key = str:get():ToString()
+                gameDelay(1, function() local ok, e = pcall(BD.GH.gone, key); if not ok then log("GH: " .. tostring(e):sub(1, 150)) end end)
+                return
+            end
+            if ty ~= BD.NT.TYPE then return end
+            local pic, txt = str:get():ToString():match("^([^|]*)|(.+)$")
+            if not txt then return end
+            gameDelay(1, function()
+                local ok2 = pcall(function()
+                    StaticFindObject("/Game/Blueprints/GameFunctionLibrary.Default__GameFunctionLibrary_C"):CreateNotificationUI(FText(txt), BD.PJ.asset(pic), { R = 1.0, G = 1.0, B = 1.0, A = 1.0 }, 2.0, false, dnLocalPC().Pawn)
+                end)
+                log(("NT: the host passed on '%s' -> %s"):format(txt, tostring(ok2)))
+            end)
+        end)
+    end)
+    log("NT: message hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(err):sub(1, 120)))
+end
+-- Items only on a joiner's screen. ShariDC took a wallet and money out of a crate
+-- and had them twice; the extra ones couldn't be moved or used. Not recreated, so
+-- this looks at the result: a joiner's inventory window is all their game has,
+-- the host has the items. Ask the host about a few of them at a time (new ones
+-- first), and take off what the host says it doesn't have, twice in a row.
+BD.GH = { TAG = 0x53444748, TYPE = "SDMPGone", seen = {}, at = 0 }
+BD.GH.slots = function()
+    local out, me = {}, safe(function() return dnLocalPC().Pawn end, nil)
+    local jig = dnValid(me) and safe(function() return me.BP_JigMultiplayer end, nil)
+    if not dnValid(jig) then return out end
+    local mine = jig:GetAddress()
+    for _, w in ipairs(safe(function() return FindAllOf("JSI_Slot_C") end, nil) or {}) do
+        if dnValid(w) and dnValid(safe(function() return w.JigDataAsset end, nil)) and dnValid(safe(function() return w.ContainerMother end, nil))
+           and safe(function() return w.ContainerMother.JigMultiplayerComp:GetAddress() end, 0) == mine and not BD.oldSlot(me, w) then
+            local o = {}
+            if pcall(function() w:GetUniqueID(o) end) then
+                local g = bdGuid(o)
+                if g.A ~= 0 or g.B ~= 0 then out[#out + 1] = { w = w, g = g, k = g.A .. "," .. g.B } end
+            end
+        end
+    end
+    return out, me, jig
+end
+BD.GH.name = function(w)
+    return ("%s x%s in %s"):format(safe(function() return bdPath(w.JigDataAsset):match("([%w_]+)$") end, "?"),
+        tostring(safe(function() return w.ItemCount end, "?")), safe(function() return w.ContainerMother:GetFName():ToString() end, "?"))
+end
+BD.GH.tick = function()
+    if dnIsHost() or not BD.PJ.OWN.joined() then BD.GH.seen = {}; return end
+    local list, me, jig = BD.GH.slots()
+    local now, seen = os.clock(), {}
+    for _, s in ipairs(list) do
+        local r = BD.GH.seen[s.k] or { at = now, asked = 0, no = 0 }
+        r.g = s.g
+        seen[s.k] = r
+    end
+    BD.GH.seen = seen
+    -- never while an item is on its way: give a new one 4 s
+    local q = {}
+    for _, r in pairs(seen) do
+        if now - r.at > 4 and now - r.asked > (r.asked == 0 and 0 or r.no > 0 and 4 or 60) then q[#q + 1] = r end
+    end
+    table.sort(q, function(a, b) if a.no ~= b.no then return a.no > b.no end return a.asked < b.asked end)
+    for i = 1, math.min(4, #q) do
+        q[i].asked = now
+        bdForward(me, jig, { A = BD.GH.TAG, B = q[i].g.A, C = q[i].g.B, D = 0 })
+    end
+end
+-- host: does this joiner have the item?
+BD.GH.rx = function(who, u)
+    local jig = dnValid(who) and safe(function() return who.BP_JigMultiplayer end, nil)
+    if not dnValid(jig) then return end
+    local items = BD.PJ.itemsOf(jig)
+    if #items == 0 then return end   -- not loaded yet
+    for _, it in ipairs(items) do if it.g.A == u.B and it.g.B == u.C then return end end
+    local pc = safe(function() return who.Controller end, nil)
+    if dnValid(pc) then pc:ClientMessage(u.B .. "," .. u.C, FName(BD.GH.TYPE), 0.0) end
+end
+BD.GH.gone = function(key)
+    local r = BD.GH.seen[key]
+    if not r then return end
+    r.no = r.no + 1
+    if r.no < 2 then return end
+    for _, s in ipairs((BD.GH.slots())) do
+        if s.k == key then
+            local nm, ok = BD.GH.name(s.w), nil
+            if not BD.GH.dry then
+                ok = pcall(function()
+                    s.w:RemoveCount(math.max(1, tonumber(s.w.ItemCount) or 1), true, true, {}, {})
+                    s.w:RemoveFromJSIParent({})
+                end)
+            end
+            log(("GH: %s was only on my screen, the host doesn't have it - took it off -> %s"):format(nm, tostring(ok)))
+        end
+    end
+    BD.GH.seen[key] = nil
+end
+-- Repair kits. Repairing sets the new condition of the item and of the kit in
+-- MainJigContainers, which only the host has: for a joiner nothing happened.
+-- Send both numbers to the host. Only right after a kit was looked up: weapon
+-- wear goes through the same function, and the host works that out itself.
+BD.RP = { TAG = 0x53445250, at = -9 }
+BD.RP.hook = function()
+    if BD.RP.on or not dnValid(StaticFindObject(BD_JIG .. "ServerFunc_UpdateDurabilityByUID")) then return end
+    BD.RP.on = true
+    local function mine(ctx)
+        local j = safe(function() return dnLocalPC().Pawn.BP_JigMultiplayer end, nil)
+        return dnValid(j) and ctx:get():GetAddress() == j:GetAddress() and j or nil
+    end
+    local a, e1 = pcall(RegisterHook, BD_JIG .. "FindJigItemByDA", function(ctx, da)
+        if dnIsHost() then return end
+        pcall(function()
+            local n = da:get():GetFName():ToString()
+            if (n:find("Repair") or n:find("Cleaning")) and mine(ctx) then BD.RP.at = os.clock() end
+        end)
+    end)
+    local b, e2 = pcall(RegisterHook, BD_JIG .. "ServerFunc_UpdateDurabilityByUID", function(ctx, uid, dur, done)
+        if dnIsHost() or os.clock() - BD.RP.at > 0.25 then return end
+        local ok, e = pcall(function()
+            local j = mine(ctx)
+            if not j or done:get() == true then return end
+            local g, x, y = bdGuid(uid:get()), dur:get().X, dur:get().Y
+            -- condition and its most, both x10, in one number
+            local sent = bdForward(dnLocalPC().Pawn, j, { A = BD.RP.TAG, B = g.A, C = g.B,
+                D = math.floor(math.max(0, x) * 10 + 0.5) * 10000 + math.min(9999, math.floor(y * 10 + 0.5)) })
+            log(("RP: asked the host for condition %.0f on %08X -> %s"):format(x, g.A & 0xffffffff, tostring(sent)))
+        end)
+        if not ok then log("RP: " .. tostring(e):sub(1, 200)) end
+    end)
+    log("RP: repair hooks -> " .. tostring(a) .. "/" .. tostring(b) .. " " .. tostring(e1 or ""):sub(1, 80) .. tostring(e2 or ""):sub(1, 80))
+end
+BD.RP.rx = function(who, u)
+    local jig = who.BP_JigMultiplayer
+    for _, it in ipairs(BD.PJ.contents(who)) do
+        if it.g.A == u.B and it.g.B == u.C then
+            local o = {}
+            jig:GetDurability(it.g, o)
+            local was, max = tonumber(o.NewDur) or -1, (u.D % 10000) / 10
+            local x = math.max(0, math.min(max, (u.D // 10000) / 10))
+            local r = {}
+            jig:ServerFunc_UpdateDurabilityByUID(it.g, { X = x, Y = max }, r)
+            log(("RP: joiner's %s condition %.0f -> %.0f of %.0f: %s"):format(it.path:match("([%w_]+)$") or "?", was, x, max, tostring(r.Updated)))
+            return
+        end
+    end
+    log("RP: the joiner's item isn't in their inventory here")
+end
+-- Binoculars. The key asks what's in the binocular slot, from a list only the
+-- host has. Answer for a joiner from their own inventory screen.
+BD.BN = { SLOT = "Jig.PlayerSlot.Binoculars", ID = "ItemID_28_01CA27D84AF7D1014D9E2E83894C1848" }
+BD.BN.hook = function()
+    local fn = "/Game/JigSInventory/Jigsaw/Components/BP_JigHelperComp.BP_JigHelperComp_C:GetEquippedInfoBySlot"
+    if BD.BN.on or not dnValid(StaticFindObject(fn)) then return end
+    BD.BN.on = true
+    local ok, err = pcall(RegisterHook, fn, function(ctx, slot, info, eq)
+        if dnIsHost() then return end
+        local good, e = pcall(function()
+            if eq:get() == true or slot:get().TagName:ToString() ~= BD.BN.SLOT then return end
+            local me = dnLocalPC().Pawn
+            for _, w in ipairs(FindAllOf("JSI_Slot_C") or {}) do
+                if dnValid(w) and safe(function() return w.ContainerMother:GetFName():ToString() end, "") == "CBinoculars"
+                   and dnValid(safe(function() return w.JigDataAsset end, nil)) and not BD.oldSlot(me, w) then
+                    info:get()[BD.BN.ID] = w.JigDataAsset
+                    eq:set(true)
+                    if not BD.BN.said then BD.BN.said = true; log("BN: told the game my binoculars are equipped") end
+                    return
+                end
+            end
+        end)
+        if not good and not BD.BN.err then BD.BN.err = true; log("BN: " .. tostring(e):sub(1, 200)) end
+    end)
+    log("BN: binocular hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(err):sub(1, 120)))
+end
 BD.addRx = function(who, u)
     local da, n = BD.daByHash(u.B), math.max(1, math.min(100, u.C))
     if not dnValid(da) then log(("PJ: can't find the item a joiner made (hash %d)"):format(u.B)); return end
@@ -5865,6 +6097,7 @@ BD.gearTick = function()
         log("NPC: talk-over hook -> " .. tostring(ok))
     end
     BD.OWN.hook()
+    pcall(BD.NT.hook); pcall(BD.RP.hook); pcall(BD.BN.hook)
     pcall(BD.placeTick)
     pcall(BD.moveTick)
     BD.twinN = (BD.twinN or 0) + 1
@@ -8208,8 +8441,50 @@ SL.tentHook = function()
     if ok or not SL.tentErr then log("SL: tent hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 160))) end
     SL.tentErr = not ok
 end
+-- Jukebox and radios: the same, but the joiner's own window opens too. The host
+-- got one as well and couldn't move until they closed it (HoldShiftMike). One
+-- function opens and closes it (true = close), so run that on the host.
+SL.RADIOS = { "/Game/Blueprints/BuildingSystem/Actors/Furniture/Buildable_Jukebox.Buildable_Jukebox_C",
+    "/Game/Blueprints/BuildingSystem/Actors/Furniture/Buildable_Radio.Buildable_Radio_C", "/Game/Blueprints/Other/Radio/BP_Radio.BP_Radio_C" }
+SL.radioUIs = function()
+    local n = 0
+    for _, w in ipairs(safe(function() return FindAllOf("RadioUI_C") end, nil) or {}) do
+        if dnValid(w) and safe(function() return w:IsInViewport() end, false) then n = n + 1 end
+    end
+    return n
+end
+SL.radioRan = function(ctx, by)
+    if not dnIsHost() then return end
+    local who, box = safe(function() return by:get() end, nil), safe(function() return ctx:get() end, nil)
+    if not dnValid(who) or not dnValid(box) or safe(function() return who:IsLocallyControlled() end, true) then return end
+    local rc = safe(function() return box.RadioComponent end, nil)
+    local before = SL.radioUIs()
+    if not rc or not dnValid(rc) or before == 0 then return end   -- no power: nothing opened
+    local ok = pcall(function() rc:ToggleRadioUI(true) end)   -- ForceRemove?
+    log(("SL: a joiner uses %s, closed its window here -> %s (%d -> %d open)"):format(className(box), tostring(ok), before, SL.radioUIs()))
+    local pc = dnLocalPC()
+    local inv = safe(function() return pc.Pawn.BP_JigMultiplayer.InventoryWidgetRef end, nil)
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    if dnValid(inv) and dnValid(lib) and safe(function() return inv:IsInViewport() end, false) then   -- the host was in their inventory
+        pcall(function() lib:SetInputMode_GameAndUIEx(pc, inv, 0, false, false) end)
+        pc.bShowMouseCursor = true
+    end
+end
+SL.radioFn = {}
+SL.radioHook = function()
+    for _, c in ipairs(SL.RADIOS) do
+        local f = StaticFindObject(c .. ":OnServerExecuteInteract")
+        if dnValid(f) and SL.radioFn[c] ~= f:GetAddress() then
+            local ok = pcall(RegisterHook, c .. ":OnServerExecuteInteract", function(ctx, _, by)
+                local good, e = pcall(SL.radioRan, ctx, by)
+                if not good then log("SL: radio " .. tostring(e):sub(1, 160)) end
+            end)
+            if ok then SL.radioFn[c] = f:GetAddress(); log("SL: hooked " .. c:match("[^.]+$")) end
+        end
+    end
+end
 SL.hook = function()
-    if worldSettled() then pcall(SL.tentHook) end
+    if worldSettled() then pcall(SL.tentHook); pcall(SL.radioHook) end
     if SL.hooked or not worldSettled() then return end
     if not dnValid(StaticFindObject(SL.UI)) then pcall(LoadAsset, SL.UI:match("^(.-)%.")) end
     if not dnValid(StaticFindObject(SL.UI)) then return end
@@ -8449,7 +8724,7 @@ PK.hook = function()
         if k == BD.AD.K then pcall(BD.AD.told, n - k * 1000000) end
         if k == BD.PF.K then pcall(BD.PF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == BD.INF.K then pcall(BD.INF.told, math.floor(n - k * 1000000 + 0.5)) end
-        if k == PK.HIDK then PK.hostId = math.floor(n - k * 1000000 + 0.5) end
+        if k == PK.HIDK then PK.hostId, PK.hostIdAt = math.floor(n - k * 1000000 + 0.5), os.clock() end
         if k == BD.VK then
             local ok, err = pcall(BD.vehHear, me, math.floor(n - k * 1000000 + 0.5))
             if not ok and not BD.vh.hearErr then BD.vh.hearErr = true; log("VH: " .. tostring(err):sub(1, 150)) end
@@ -8592,17 +8867,17 @@ PK.rx = function(who, u)
 end
 gameLoop(2000, function() pcall(PK.refresh); pcall(PK.flush); pcall(BD.NPC.hook); pcall(BD.NPC.fwdHook); pcall(BD.NPC.openHook); pcall(WS.hostSend); pcall(SL.hook) end)
 gameLoop(3000, function() pcall(PK.send) end)
+gameLoop(2000, function()
+    local ok, e = pcall(BD.GH.tick)
+    if not ok and not BD.GH.err then BD.GH.err = true; log("GH: " .. tostring(e):sub(1, 150)) end
+end)
 -- A joiner's level, XP and skills live on the joiner's own machine and nothing
 -- kept them: every new session started over at whatever their own save had.
 -- The joiner keeps them in a small file per host (the host sends a number that
 -- stays the same for its game) and puts them back after joining.
-PK.dir = function()
-    local src = debug.getinfo(1, "S").source or ""
-    return src:match("^@(.*)[/\\]Scripts[/\\]main%.lua$") or "ue4ss/Mods/SDMPDiag"
-end
 PK.myHostId = function()
     if PK.hidMine then return PK.hidMine end
-    local path = PK.dir() .. "\\sdmp_host_id.txt"
+    local path = CS.keepPath("sdmp_host_id.txt")
     local f = io.open(path, "r")
     local n = f and tonumber(f:read("*l") or "")
     if f then f:close() end
@@ -8627,7 +8902,7 @@ PK.sendHostId = function()
     end
 end
 PK.LVF = { "CurrentLevel", "CurrentMaxXP", "CurrentXP" }
-PK.progPath = function() return PK.dir() .. "\\sdmp_progress_" .. tostring(PK.hostId) .. ".txt" end
+PK.progPath = function() return CS.keepPath("sdmp_progress_" .. tostring(PK.hostId) .. ".txt") end
 PK.progRead = function()
     local f = io.open(PK.progPath(), "r") or io.open(PK.progPath() .. ".tmp", "r")
     if not f then return nil end
@@ -8646,12 +8921,37 @@ PK.progTick = function()
     local lc = dnValid(me) and className(me) == "BP_PlayerCharacter_C" and safe(function() return pc.LevellingComponent end, nil)
     if not (lc and dnValid(lc)) then return end
     if PK.progFor ~= lc:GetAddress() then   -- a new connection: wait for this host's number
-        PK.progFor, PK.progOn, PK.hostId, PK.progTop = lc:GetAddress(), false, nil, nil
+        PK.progFor, PK.progOn, PK.progTop = lc:GetAddress(), false, nil
+        -- (it may have come just before this look: the next one is 20 s away)
+        if not (PK.hostIdAt and os.clock() - PK.hostIdAt < 6) then PK.hostId = nil end
         return
     end
     local ps, tt = PK.compOf(pc, "PassiveSkillsComponent_C"), PK.compOf(pc, "TechTreeComponent_C")
     local fields = PK.fieldList()
+    -- After the host's game went away and we joined again without restarting
+    -- ours, the game doesn't set the skill tree up a second time: no skills, and
+    -- the level was never put back (it stayed at our own game's). Do what the
+    -- game does, with the tree on the journal's skills page.
+    if PK.hostId and dnValid(tt) and not PK.treeOk(tt) then
+        PK.noTree = (PK.noTree or 0) + 1
+        if PK.noTree >= 3 then
+            local tpl, w = StaticFindObject("/Game/Blueprints/SkillTree/SkillTree.SkillTree"), nil
+            for _, h in ipairs(safe(function() return FindAllOf("BP_Ingame_C") end, nil) or {}) do
+                if dnValid(h) and safe(function() return h:IsInViewport() end, false) then w = safe(function() return h.JournalUI.Journal_SkillsUI.SkillTreeUI end, nil) end
+            end
+            if dnValid(tpl) and w and dnValid(w) then
+                tt:AssignTechTree(tpl, w)
+                log("PERK: the game had set up no skill tree after joining again, made it -> " .. tostring(PK.treeOk(tt)))
+                PK.noTree = 0
+            end
+        end
+    end
     if not (PK.hostId and ps and fields and PK.treeOk(tt)) then return end
+    -- a new tree starts with everything locked: put ours back instead of
+    -- keeping that
+    local ta = tt.TechnologyTree:GetAddress()
+    if PK.progOn and PK.treeWas ~= ta then PK.progOn = false; log("PERK: the skill tree was made again, putting my skills back") end
+    PK.treeWas = ta
     local list = PK.skills()
     if not PK.progOn then
         PK.progOn = true
@@ -8690,7 +8990,20 @@ PK.progTick = function()
         PK.progOn = false
         return
     end
-    PK.progTop = { lv = lv, xp = xp }
+    -- Skills only go away with "Reset Points", which gives the points back.
+    -- Gone without that: the game put its own save's tree over ours (a player
+    -- lost 16 points' worth: no skills and 0 points left, until they reset).
+    local have, pts = 0, tonumber(tt.SkillPoints) or 0
+    for _, sk in ipairs(list) do if safe(function() return tt:IsTechnologyUnlocked(sk.a) end, false) == true then have = have + 1 end end
+    if top and top.have and have < top.have and pts <= top.pts then
+        PK.skBack = (PK.skBack or 0) + 1
+        if PK.skBack <= 5 then
+            log(("PERK: %d of my skills went away without a reset - putting them back"):format(top.have - have))
+            PK.progOn = false
+            return
+        end
+    end
+    PK.progTop = { lv = lv, xp = xp, have = have, pts = pts }
     local out = {}
     for _, k in ipairs(PK.LVF) do out[#out + 1] = k .. "=" .. tostring(lc[k]) end
     for _, fd in ipairs(fields) do out[#out + 1] = "p." .. fd.n .. "=" .. tostring(ps[fd.n]) end
@@ -8786,6 +9099,46 @@ BD.vehGhosts = function()
             pcall(function() v:SetActorTickEnabled(false) end)
             local l = safe(function() return v:K2_GetActorLocation() end, { X = 0, Y = 0 })
             log(("VH: hid our own copy of %s at %.0f,%.0f (only the host's vehicles are real)"):format(className(v), l.X, l.Y))
+        end
+    end
+    local ok, e = pcall(BD.vehPark)
+    if not ok and not BD.vh.parkErr then BD.vh.parkErr = true; log("VH: parked cars: " .. tostring(e):sub(1, 150)) end
+end
+-- Until it was hidden, our own copy of a parked car stood in the host's one and
+-- the two pushed each other apart, up to 160 m. A parked car sends no new position,
+-- so it stayed where it was thrown while the host's blocked the way unseen, until
+-- someone bumped it (ShariDC's truck). Put a parked car back where the host
+-- has it, once it has been off by the same spot for two looks.
+BD.vh.off = {}
+BD.vehPark = function()
+    local was = BD.vh.off
+    BD.vh.off = {}
+    for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
+        if BD.here(v) and safe(function() return v:GetLocalRole() end, 0) == 1 then
+            local rm = v.ReplicatedMovement
+            local to, vel, l = rm.Location, rm.LinearVelocity, v:K2_GetActorLocation()
+            local d = math.sqrt((to.X - l.X) ^ 2 + (to.Y - l.Y) ^ 2 + (to.Z - l.Z) ^ 2)
+            local still = math.abs(vel.X) + math.abs(vel.Y) + math.abs(vel.Z) < 5
+            if still and d > 40 and (to.X ~= 0 or to.Y ~= 0) then
+                local key = v:GetAddress()
+                local o = was[key] or { n = 0, tries = 0 }
+                if o.x == to.X and o.y == to.Y then o.n = o.n + 1 else o.n, o.tries = 1, 0 end
+                o.x, o.y = to.X, to.Y
+                BD.vh.off[key] = o
+                if o.n >= 2 and o.tries < 5 then
+                    o.tries = o.tries + 1
+                    local rot = rm.Rotation
+                    local ok = pcall(function()
+                        v:K2_SetActorLocationAndRotation({ X = to.X, Y = to.Y, Z = to.Z + 5 }, { Pitch = rot.Pitch, Yaw = rot.Yaw, Roll = rot.Roll }, false, {}, true)
+                    end)
+                    -- it can still be flying: stop it, or it's off again
+                    local zero = { X = 0, Y = 0, Z = 0 }
+                    local s1 = pcall(function() v.Mesh:SetAllPhysicsLinearVelocity(zero, false) end)
+                    local s2 = pcall(function() v.Mesh:SetAllPhysicsAngularVelocityInDegrees(zero, false) end)
+                    ok = ok and s1 and s2
+                    log(("VH: %s was %.0f cm from where the host has it, put it back -> %s"):format(className(v), d, tostring(ok)))
+                end
+            end
         end
     end
 end
@@ -8992,9 +9345,9 @@ PJ.idOf = function(p)
     end
     return nil
 end
-local function pjMetaPath(id) return pjDir() .. "\\sdmp_save_" .. id .. ".txt" end
+local function pjMetaPath(id) return CS.keepPath("sdmp_save_" .. id .. ".txt") end
 PJ.readMeta = function(id)
-    local f = io.open(pjMetaPath(id), "r"); if not f then return nil end
+    local f = io.open(pjMetaPath(id), "r") or io.open(pjMetaPath(id) .. ".tmp", "r"); if not f then return nil end
     local m = {}
     for line in f:lines() do
         local k, v = line:match("^([%w_]+)=(.*)$")
@@ -9004,10 +9357,13 @@ PJ.readMeta = function(id)
     return m
 end
 local function pjWriteMeta(id, m)
-    local f = io.open(pjMetaPath(id), "w"); if not f then return false end
+    -- a game that dies while writing must not leave half a file behind
+    local path = pjMetaPath(id)
+    local f = io.open(path .. ".tmp", "w"); if not f then return false end
     for k, v in pairs(m) do f:write(k .. "=" .. tostring(v) .. "\n") end
     f:close()
-    return true
+    os.remove(path)
+    return os.rename(path .. ".tmp", path) == true
 end
 local PJ_STATS = {
     { "MedicalComponent", "Health" }, { "Hunger&ThirstComponent", "CurrentHunger" },
@@ -9141,6 +9497,16 @@ PJ.loadSlot = function(p, slot)
     end
     return ok, tostring(err or "")
 end
+-- a second copy of a joiner's save, "SDMP_<id>_bak": renamed to the normal name
+-- it brings back what they had when they last joined
+PJ.backup = function(id, why)
+    local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local slot = "SDMP_" .. id
+    if not safe(function() return GS:DoesSaveGameExist(slot, 0) end, false) then return end
+    local L = safe(function() return GS:LoadGameFromSlot(slot, 0) end, nil)
+    if not dnValid(L) or PJ.saveCount(L) < 1 then return end
+    log(("PJ: kept a second copy of %s's save (%d items, %s) -> %s"):format(id, PJ.saveCount(L), why, tostring(safe(function() return GS:SaveGameToSlot(L, slot .. "_bak", 0) end, false))))
+end
 PJ.save = function(p, id)
     local ok, why = PJ.saveSlot(p, "SDMP_" .. id)
     local m = { items = (PJ.itemCount(p)), saved = os.time(), slot = "SDMP_" .. id }
@@ -9151,13 +9517,209 @@ PJ.save = function(p, id)
     if ok then pjWriteMeta(id, m) end
     return ok, why, m.items
 end
--- the meta file (in the mod folder) and the save itself (in the game's save
+-- The host's world is only kept when the game saves (F5, autosave, the menu),
+-- the joiner every 30 s. When the host's game crashed, or was closed without
+-- saving, the world went back to its last save and the joiner didn't: what they
+-- had just put in a chest was gone from both, or was in both. And a joiner who
+-- emptied their pockets, had the host save and left within 30 s kept it all.
+-- So each world save also keeps the joiners as they are at that moment, and a
+-- joiner coming into a freshly loaded world gets the one that belongs to it.
+PJ.W = { live = {} }   -- live: already played in this world, their own save is the newest
+PJ.W.slot = function()
+    local L, out = StaticFindObject("/Script/EasyMultiSave.Default__EMSFunctionLibrary"), {}
+    local pc = dnLocalPC()
+    if not (dnValid(L) and pc) then return nil end
+    pcall(function() L:GetSlotInfoSaveGame(pc, out) end)
+    local n = out.SaveGameName and safe(function() return out.SaveGameName:ToString() end, nil)
+    return type(n) == "string" and n ~= "" and n or nil
+end
+PJ.W.base = function(id, slot)
+    return CS.keepPath("sdmp_world_" .. (id .. "_" .. slot):gsub("[^%w_-]", function(c) return ("%%%02X"):format(c:byte()) end))
+end
+PJ.W.sav = function(id)
+    local la = os.getenv("LOCALAPPDATA")
+    return la and (la .. "\\SurrounDead\\Saved\\SaveGames\\SDMP_" .. id .. ".sav")
+end
+PJ.W.read = function(path)
+    local f = path and io.open(path, "rb"); if not f then return nil end
+    local t = f:read("a"); f:close()
+    return t and #t > 0 and t or nil
+end
+PJ.W.write = function(path, t)
+    local f = io.open(path .. ".tmp", "wb"); if not f then return false end
+    f:write(t); f:close(); os.remove(path)
+    return os.rename(path .. ".tmp", path) == true
+end
+PJ.W.ids = function(add)
+    local path, l = CS.keepPath("sdmp_world_ids.txt"), {}
+    for id in (PJ.W.read(path) or ""):gmatch("[^\r\n]+") do l[id] = true end
+    if add and not l[add] then
+        l[add] = true
+        local o = {}; for id in pairs(l) do o[#o + 1] = id end
+        PJ.W.write(path, table.concat(o, "\n") .. "\n")
+    end
+    return l
+end
+-- host: a new world since the last look? Then nobody has played in it yet
+PJ.W.check = function()
+    local gm = safe(function() return FindFirstOf("BP_SurroundeadGameMode_C") end, nil)
+    local a = dnValid(gm) and gm:GetAddress()
+    if a and a ~= PJ.W.world then PJ.W.world, PJ.W.live, PJ.W.from = a, {}, PJ.W.slot() end
+end
+-- host: this joiner is about to get their things
+PJ.W.pick = function(id)
+    if PJ.W.live[id] then return end
+    PJ.W.live[id] = true
+    local slot = PJ.W.slot()
+    if not slot then return end
+    local b = PJ.W.base(id, slot)
+    local sav, txt = PJ.W.read(b .. ".sav"), PJ.W.read(b .. ".txt")
+    if not (sav and txt) or txt == PJ.W.read(pjMetaPath(id)) then return end
+    local cur, curT = PJ.W.read(PJ.W.sav(id)), PJ.W.read(pjMetaPath(id))
+    -- keep what they had, in case anyone wants it back
+    if cur then PJ.W.write(b .. "_before.sav", cur) end
+    if curT then PJ.W.write(b .. "_before.txt", curT) end
+    local ok = PJ.W.write(PJ.W.sav(id), sav) and PJ.W.write(pjMetaPath(id), txt)
+    log(("PJ: this world was last saved with %s having %s items (their newest save: %s) - using that one -> %s"):format(id,
+        txt:match("items=(%d+)") or "?", (curT or ""):match("items=(%d+)") or "none", tostring(ok)))
+end
+-- host: the game saved the world to this slot
+PJ.W.saved = function(slot)
+    if not dnIsHost() or not slot then return end
+    PJ.W.check()
+    local said = {}
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        for id, st in pairs(PJ.st) do
+            if dnValid(p) and st.pawn == p:GetAddress() and st.ready and not st.kitAt and dnValid(safe(function() return p.Controller end, nil))
+               and not safe(function() return p["PlayerDead?"] end, true) and not DN.isDown(p) then
+                st.lastSave = os.clock()
+                local ok, _, n = PJ.save(p, id)
+                said[#said + 1] = ("%s now (%s items, %s)"):format(id, tostring(n), tostring(ok))
+            end
+        end
+    end
+    for id in pairs(PJ.W.live) do PJ.W.ids(id) end
+    for id in pairs(PJ.W.ids()) do
+        local to, sav, txt = PJ.W.base(id, slot)
+        if PJ.W.live[id] then
+            sav, txt = PJ.W.read(PJ.W.sav(id)), PJ.W.read(pjMetaPath(id))
+        elseif PJ.W.from and PJ.W.from ~= slot then   -- not here today: same as in the save this world came from
+            local b = PJ.W.base(id, PJ.W.from)
+            sav, txt = PJ.W.read(b .. ".sav"), PJ.W.read(b .. ".txt")
+        end
+        if sav and txt then
+            local ok = PJ.W.write(to .. ".sav", sav) and PJ.W.write(to .. ".txt", txt)
+            if #said > 0 or not ok then log(("PJ: world saved (%s), kept %s with it: %s"):format(slot, table.concat(said, ", "), tostring(ok))) end
+        end
+    end
+end
+-- Joiner: "Save" (F5, the pause menu) writes the world around them, the
+-- host's, over their own single player save. Their own game was gone, and the
+-- next time they joined, their game loaded the host's base out of that save
+-- first: a second copy of every chest, wall and door on top of the real ones,
+-- and a chest whose copy they looked at couldn't be opened until the host moved
+-- the real one. So in co-op their own save files are put back after each save,
+-- and copies that came out of an older one are taken away.
+PJ.OWN = { files = { "/Level.sav", "/Player.sav", "/PlayerInfo.sav", "/General.sav", "/Difficulties.sav", "/Slot.sav", "/Thumb.sav", "_SDQuests.sav", "_SkillTree.sav" } }
+PJ.OWN.joined = function()
+    local pc = dnLocalPC()
+    local w = pc and safe(function() return pc:GetWorld() end, nil)
+    local nd = dnValid(w) and safe(function() return w.NetDriver end, nil)
+    local sc = nd and dnValid(nd) and safe(function() return nd.ServerConnection end, nil)
+    return sc ~= nil and sc ~= false and dnValid(sc)
+end
+PJ.OWN.dir = function(slot)
+    local la = os.getenv("LOCALAPPDATA")
+    return la and (la .. "\\SurrounDead\\Saved\\SaveGames\\" .. slot)
+end
+PJ.OWN.putBack = function(slot)
+    local K = PJ.OWN.kept
+    if not K or K.slot ~= slot then return end
+    local n = 0
+    for f, t in pairs(K.data) do
+        if PJ.W.read(K.dir .. f) ~= t and PJ.W.write(K.dir .. f, t) then n = n + 1 end
+    end
+    if n > 0 then log(("OWN: my own save \"%s\" is as it was before co-op again (%d files)"):format(slot, n)) end
+    return n
+end
+PJ.OWN.saved = function(slot)
+    if dnIsHost() or not slot or not PJ.OWN.joined() then return end
+    -- the world part is written in the background: look more than once
+    for _, ms in ipairs({ 2000, 5000, 12000 }) do gameDelay(ms, function() pcall(PJ.OWN.putBack, slot) end) end
+    if not PJ.OWN.said then
+        PJ.OWN.said = true
+        pcall(dnNotify, "Only the host saves in co-op. Your own save is unchanged", dnLocalPC().Pawn, 6.0)
+    end
+end
+PJ.OWN.tick = function()
+    if dnIsHost() or not PJ.OWN.joined() then PJ.OWN.kept = nil; return end
+    if not PJ.OWN.kept then
+        local slot = PJ.W.slot()
+        if slot then
+            local K, n = { slot = slot, dir = PJ.OWN.dir(slot), data = {} }, 0
+            for _, f in ipairs(PJ.OWN.files) do
+                local t = K.dir and PJ.W.read(K.dir .. f)
+                if t then K.data[f] = t; n = n + 1 end
+            end
+            PJ.OWN.kept = K
+            log(("OWN: keeping my own save \"%s\" safe while in co-op (%d files)"):format(slot, n))
+        end
+    end
+    -- Mine (not the host's, role 3) and made while running (level-placed
+    -- things have no 2147... number). What I build is the host's too, and the
+    -- see-through preview isn't one of these.
+    -- A destroyed one stays in the list until the game cleans up: once is enough.
+    local n, was = 0, PJ.OWN.gone or {}
+    PJ.OWN.gone = {}
+    for _, a in ipairs(safe(function() return FindAllOf("Buildable_MASTER_C") end, nil) or {}) do
+        if dnValid(a) and safe(function() return a.Role end, 0) == 3 then
+            local nm = a:GetFName():ToString()
+            local key = nm .. a:GetAddress()
+            if was[key] then PJ.OWN.gone[key] = true
+            elseif nm:find("_2147%d%d%d%d%d%d$") and pcall(function() a:K2_DestroyActor() end) then
+                n = n + 1
+                PJ.OWN.gone[key] = true
+            end
+        end
+    end
+    if n > 0 then log(("OWN: took away %d built thing(s) that came out of my own save"):format(n)) end
+end
+gameLoop(2000, function()
+    local ok, e = pcall(PJ.OWN.tick)
+    if not ok and not PJ.OWN.err then PJ.OWN.err = true; log("OWN: " .. tostring(e):sub(1, 200)) end
+end)
+PJ.W.hook = function()
+    if PJ.W.hooked or not PJ.enabled then return end
+    local f = "/Game/Blueprints/SD_GameInstance.SD_GameInstance_C:AddSaveSlot"
+    if not dnValid(StaticFindObject(f)) then return end
+    PJ.W.hooked = true
+    local ok = pcall(RegisterHook, f, function(_, slot)
+        local n = safe(function() return slot:get():ToString() end, nil)
+        gameDelay(1, function()
+            local good, e = pcall(PJ.W.saved, n)
+            pcall(PJ.OWN.saved, n)
+            if not good then log("PJ: world save: " .. tostring(e):sub(1, 200)) end
+        end)
+    end)
+    log("PJ: world save hook -> " .. tostring(ok))
+end
+-- the meta file (CS.keepPath) and the save itself (in the game's save
 -- folder, which is a different one with and without Steam) can disagree
 PJ.hasSave = function(id)
     local m = PJ.readMeta(id)
-    if not m then return nil end
     local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-    if not safe(function() return GS:DoesSaveGameExist(m.slot or ("SDMP_" .. id), 0) end, false) then return nil end
+    local slot = m and m.slot or ("SDMP_" .. id)
+    if not safe(function() return GS:DoesSaveGameExist(slot, 0) end, false) then return nil end
+    if not m then
+        -- The save is there but the text file is gone (the mod's folder was
+        -- deleted for an update). This used to count as "no save": the joiner
+        -- got the starting clothes and that was saved over all they had.
+        local L = safe(function() return GS:LoadGameFromSlot(slot, 0) end, nil)
+        local n = dnValid(L) and PJ.saveCount(L) or 0
+        log(("PJ: %s has a save with %d items but no text file for it"):format(id, n))
+        if n < 1 then return nil end
+        m = { items = n, slot = slot }
+    end
     -- 0.1.15 and older could save a joiner with nothing at all: no clothes, so
     -- no pockets either. Start them over with the starting clothes.
     if tonumber(m.items) == 0 then return nil end
@@ -9168,6 +9730,10 @@ PJ.load = function(p, id)
     if not m then return false, "no save" end
     local before = PJ.itemCount(p)
     local ok, why = PJ.loadSlot(p, m.slot or ("SDMP_" .. id))
+    if not ok and tostring(why):find("slot=false", 1, true) then   -- the file is there but can't be read
+        ok, why = PJ.loadSlot(p, "SDMP_" .. id .. "_bak")
+        log(("PJ: %s's save can't be read, used the second copy -> %s"):format(id, tostring(ok)))
+    end
     for _, sdef in ipairs(PJ_STATS) do
         local v = tonumber(m[sdef[1] .. "_" .. sdef[2]])
         -- saves from before the 2026-11 update used the old component name
@@ -9254,7 +9820,9 @@ end
 -- host, once a second
 PJ.bodyAt = {}   -- when the host first saw each joiner body
 PJ.hostTick = function()
+    PJ.W.hook()
     if not dnCoop() then return end
+    PJ.W.check()
     local now = os.clock()
     local bodies = {}
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
@@ -9291,6 +9859,10 @@ PJ.hostTick = function()
                     local setUp = math.max(now + 1, bodies[a0] + 8)
                     -- the id also means they can see the world now: dress everyone
                     CS.due[#CS.due + 1] = os.time() + 1
+                    if not PJ.testReconnect then
+                        local good, e = pcall(PJ.W.pick, id)
+                        if not good then log("PJ: world copy: " .. tostring(e):sub(1, 200)) end
+                    end
                     if st.died and not PJ.testReconnect then
                         st.died = false; st.ready = true; st.kitAt = setUp; PJ.anyReady = true
                         log("PJ: " .. id .. " respawned after dying - starting fresh")
@@ -9303,7 +9875,7 @@ PJ.hostTick = function()
                         log("PJ: " .. id .. " has no save yet")
                     end
                 elseif st.loadAt and now >= st.loadAt then
-                    local m = PJ.readMeta(id) or {}
+                    local m = PJ.hasSave(id) or {}
                     local _, nc = PJ.itemCount(p)
                     if nc < 1 and now < st.loadAt + 20 then goto continue end   -- inventory not built yet
                     st.loadAt = nil
@@ -9324,6 +9896,16 @@ PJ.hostTick = function()
                 elseif st.readyAt and now >= st.readyAt then
                     -- (loading again on a shortfall made it worse: one load, then accept)
                     local have = PJ.itemCount(p)
+                    -- Most of it missing: the load didn't work. The next save
+                    -- would put that over the good one, so try again first, and
+                    -- keep a copy whatever happens.
+                    if (st.want or 0) >= 3 and have < st.want / 2 and (st.tries or 0) < 3 then
+                        st.tries = (st.tries or 0) + 1
+                        st.readyAt, st.loadAt = nil, now + 3
+                        log(("PJ: %s has %d items but the save had %d - loading again (%d)"):format(id, have, st.want, st.tries))
+                        goto continue
+                    end
+                    PJ.backup(id, have >= (st.want or 0) / 2 and "as they joined" or "the load came up short")
                     st.readyAt, st.ready = nil, true
                     PJ.anyReady = true
                     log(("PJ: %s now has %d items (save had %s), health %s"):format(id, have, tostring(st.want), tostring(dnHealth(p))))
@@ -9348,8 +9930,9 @@ PJ.hostTick = function()
                             log(("PJ: gave %s the starting rags: %d"):format(id, da and PJ.giveBack(p, { { da = da, n = 2 } }) or 0))
                         end)
                     end
-                elseif st.ready and not DN.isDown(p) and now - (st.lastSave or 0) >= 30 then
-                    st.lastSave = now
+                elseif st.ready and not DN.isDown(p) and (now - (st.lastSave or 0) >= 30
+                       or (now - (st.lastSave or 0) >= 5 and st.cnt ~= PJ.itemCount(p))) then   -- something came or went: they may leave any moment
+                    st.lastSave, st.cnt = now, PJ.itemCount(p)
                     local ok, why, items = PJ.save(p, id)
                     if not PJ.said[id] or PJ.said[id] ~= items or not ok then
                         PJ.said[id] = items
@@ -9403,6 +9986,7 @@ end
 -- joiner: tell the host who we are (repeat until the name sticks)
 PJ.clientTick = function()
     PJ.t = PJ.t + 1
+    PJ.W.hook()
     -- every second until the name sticks: the host can't load our things before it
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
@@ -10174,7 +10758,7 @@ do
             -- the joiner now carries copies of the host's items (same item ids),
             -- which later tests must not inherit: stop saving it and forget its save
             PJ.enabled = false
-            if z.id then os.remove(pjMetaPath(z.id)) end
+            if z.id then PJ.writeMeta(z.id, { items = 0 }) end   -- 0 items = start over
             fwrite("sdmp_done.txt", "1")
             z.t = 1000
         end

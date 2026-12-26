@@ -73,10 +73,13 @@ function Reset-Handoff {
     # Old logs would otherwise be read back as this run's results if the mod
     # never loads (e.g. UE4SS fails to start after a game update).
     # (and the co-op party quest list, so test quests don't pile up)
-    foreach ($f in "sdmp_host.log", "sdmp_client.log", "sdmp_party_quests.txt") {
-        $p = Join-Path $ModDir $f
+    $saved = "$env:LOCALAPPDATA\SurrounDead\Saved"
+    foreach ($p in "$ModDir\sdmp_host.log", "$ModDir\sdmp_client.log", "$ModDir\sdmp_party_quests.txt", "$saved\sdmp_party_quests.txt") {
         if (Test-Path $p) { Remove-Item -LiteralPath $p -Force }
     }
+    # the test joiner as kept with the last world save: a test has to start from
+    # the joiner's own save (the cloth fixture), not from that
+    Remove-Item "$saved\sdmp_world_SDMP-$env:COMPUTERNAME-$($env:USERNAME)_*" -Force -ErrorAction SilentlyContinue
 }
 
 # UE4SS writes one shared log; a fatal init error there means no mod loaded.
@@ -119,14 +122,14 @@ function Read-Results($dir) {
 }
 
 # The test joiner's save: the .sav in the game's save folder plus a small text
-# file next to the mod. The cloth test only means something from one state (boots
+# file in the game's Saved folder. The cloth test only means something from one state (boots
 # on, no shirt, a jacket in the pocket), so it starts from a kept copy in
 # research\stage\fixtures\cloth and the joiner's own save goes back afterwards.
 # No copy there: the test runs from whatever the last test left.
 $ClothFixture = Join-Path $RunsDir "..\fixtures\cloth"
 function Copy-JoinerSave([string]$from, [string]$to) {
     $id = "SDMP-$env:COMPUTERNAME-$env:USERNAME"
-    $live = @{ "SDMP_$id.sav" = "$env:LOCALAPPDATA\SurrounDead\Saved\SaveGames"; "sdmp_save_$id.txt" = $ModDir }
+    $live = @{ "SDMP_$id.sav" = "$env:LOCALAPPDATA\SurrounDead\Saved\SaveGames"; "sdmp_save_$id.txt" = "$env:LOCALAPPDATA\SurrounDead\Saved" }
     foreach ($f in $live.Keys) {
         $src = Join-Path $(if ($from) { $from } else { $live[$f] }) $f
         $dst = Join-Path $(if ($to) { $to } else { $live[$f] }) $f
