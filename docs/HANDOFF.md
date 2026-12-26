@@ -1804,3 +1804,6 @@ clean, so the script is the likely cause, not proven. Teleporting a car with a j
 in it far away throws the joiner out on their side only (test artefact).
 Per-frame measuring: hook the local character's ReceiveTick, compare each step with
 speed x this or the previous frame time (the car runs one frame behind).
+
+**Suite on the final code (2026-12-26):** 15 of 15 on the first run, code of 784d067.
+Only the version number changed after it.

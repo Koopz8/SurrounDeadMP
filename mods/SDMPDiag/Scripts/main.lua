@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.21-beta"
+local SDMP_VERSION = "0.1.22-beta"
 
 local UEHelpers = require("UEHelpers")
 -- LoadAsset wants "/Game/X/Name.Name": with only the package it does nothing and
