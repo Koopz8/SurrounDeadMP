@@ -3289,15 +3289,18 @@ end
 -- replays the current mesh of every skeletal mesh component on every player
 -- through that same multicast. Body Part = None skips the game's body-part
 -- swapping and just sets the mesh.
-local CS = { known = {}, due = {}, err = false }
+-- (MARK: any name the game doesn't know works like None, and tells the joiner's
+-- mod that this is the host's word and not the joiner's own equip code.)
+local CS = { known = {}, due = {}, err = false, MARK = "SDMPHost" }
 local CS_SLOTS = { "Torso", "Biceps", "LowerThighs", "Clothing_Feet", "Clothing_Legs", "Clothing_Torso", "head",
                    "Clothing_Gloves", "Arms", "Feet", "LowerLegs", "Legs", "Hands", "Clothing_Armor" }
-local function clothingResend(why)
+local function clothingResend(why, only)
     local smc = StaticFindObject("/Script/Engine.SkeletalMeshComponent")
     if not dnValid(smc) then return end
     local sent, pawns = 0, 0
     for _, p in ipairs(livePlayers(3)) do
-        if dnValid(p) and not safe(function() return p["PlayerDead?"] end, false) then
+        if dnValid(p) and (not only or only[safe(function() return p:GetAddress() end, 0)])
+           and not safe(function() return p["PlayerDead?"] end, false) then
             pawns = pawns + 1
             local main = safe(function() return p.Mesh:GetAddress() end, 0)
             -- the character Blueprint's own component variables (Torso, Arms,
@@ -3359,7 +3362,7 @@ local function clothingDrain()
     while i <= #CS.queue do
         local it = CS.queue[i]
         local k = safe(function() return it.p:GetAddress() end, 0)
-        if (perPawn[k] or 0) >= 2 then
+        if (perPawn[k] or 0) >= 4 then
             i = i + 1
         else
             table.remove(CS.queue, i)
@@ -3370,7 +3373,7 @@ local function clothingDrain()
                 -- would otherwise be put back in the old piece (cloth flake)
                 local mesh = safe(function() return it.c:GetSkeletalMeshAsset() end, nil) or safe(function() return it.c.SkeletalMesh end, nil)
                 if mesh ~= nil and not dnValid(mesh) then mesh = nil end
-                local ok, err = pcall(function() it.p:MC_AttachClothing(it.c, mesh, {}, true, FName("None"), false) end)
+                local ok, err = pcall(function() it.p:MC_AttachClothing(it.c, mesh, {}, true, FName(CS.MARK), false) end)
                 if not ok and not CS.err then CS.err = true; log("CS: MC_AttachClothing failed: " .. tostring(err)) end
             end
         end
@@ -3512,6 +3515,45 @@ local function clothingSync()
         if now >= CS.due[i] then table.remove(CS.due, i); run = true end
     end
     if run then clothingResend("player joined") end
+    if CS.gt % 2 == 0 and dnCoop() then pcall(CS.watchLooks) end
+end
+-- Skin through the clothes (IRISHBASTARD): when someone changes clothes the
+-- game also takes away the bare body parts underneath (torso, legs, hands...).
+-- On a joiner's machine its own equip code then puts them back, for every
+-- player it sees, and sometimes keeps a piece that was taken off. The host has
+-- it right, so after every change of a player's look the host sends all their
+-- slots again: once the look has held for a moment and once more 3 s later
+-- (the joiner's own code can run late, and these sends can get lost).
+CS.looks = {}
+CS.watchLooks = function()
+    if not CS.names then return end
+    local now, seen, only, any = os.clock(), {}, {}, false
+    for _, p in ipairs(livePlayers(3)) do
+        local k = dnValid(p) and safe(function() return p:GetAddress() end, nil)
+        if k then
+            seen[k] = true
+            local t = {}
+            for i, n in ipairs(CS.names) do
+                t[i] = safe(function()
+                    local m = p[n]:GetSkeletalMeshAsset()
+                    return dnValid(m) and m:GetAddress() or 0
+                end, 0)
+            end
+            local look = table.concat(t, ",")
+            local e = CS.looks[k]
+            if not e then
+                CS.looks[k] = { look = look }
+            elseif e.look ~= look then
+                e.look, e.at, e.again = look, now + 0.7, now + 3.7
+            elseif e.at and now >= e.at then
+                e.at = nil; only[k] = true; any = true
+            elseif e.again and now >= e.again then
+                e.again = nil; only[k] = true; any = true
+            end
+        end
+    end
+    for k in pairs(CS.looks) do if not seen[k] then CS.looks[k] = nil end end
+    if any then clothingResend("changed clothes", only) end
 end
 -- Joiners lost clothing they put on: the server's MC_AttachClothing(slot, mesh)
 -- arrives, then the joiner's own copy of the equip code runs a second
@@ -3523,7 +3565,7 @@ CS.FLAG = { Clothing_Torso = "ClothingTorsoEquipped?", Clothing_Legs = "Clothing
             Clothing_Feet = "ClothingFeetEquipped?", Clothing_Gloves = "ClothingGlovesEquipped?",
             Clothing_Armor = "BodyArmorEquipped?" }
 CS.last = {}
-CS.keepClothing = function(ctx, comp, mesh)
+CS.keepClothing = function(ctx, comp, mesh, part)
     if dnIsHost() then return end
     local p = safe(function() return ctx:get() end, nil)
     local c = safe(function() return comp:get() end, nil)
@@ -3534,11 +3576,14 @@ CS.keepClothing = function(ctx, comp, mesh)
     local key = ("%X.%s"):format(safe(function() return p:GetAddress() end, 0), slot)
     local m = safe(function() return mesh:get() end, nil)
     if dnValid(m) then CS.last[key] = m; return end
+    -- the host says this slot is empty: don't put anything back
+    if safe(function() return part:get():ToString() end, "") == CS.MARK then CS.last[key] = nil; return end
     local keep = CS.last[key]
     if not dnValid(keep) then return end
     gameDelay(600, function()
         if not (dnValid(p) and dnValid(c) and dnValid(keep)) then return end
         if safe(function() return p[flag] end, false) ~= true then CS.last[key] = nil; return end
+        if CS.last[key] == nil then return end   -- the host emptied it meanwhile
         local cur = safe(function() return c:GetSkeletalMeshAsset() end, nil)
         if dnValid(cur) then return end
         local ok = pcall(function() c:SetSkeletalMeshAsset(keep) end)
@@ -3814,8 +3859,8 @@ local function csClientWatch()
     CS.hooked = true
     CS.rx = 0
     pcall(function()
-        RegisterHook("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:MC_AttachClothing", function(ctx, comp, mesh)
-            pcall(CS.keepClothing, ctx, comp, mesh)
+        RegisterHook("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:MC_AttachClothing", function(ctx, comp, mesh, _, _, part)
+            pcall(CS.keepClothing, ctx, comp, mesh, part)
             CS.rx = CS.rx + 1
             if CS.rx <= 60 then
                 local c = safe(function() return comp:get() end, nil)
@@ -9743,8 +9788,9 @@ do
         end
         gameDelay(#list * 700 + 5000, function()
             local m = A.torsoMesh(me)
-            alog(("CL RESULT(client) I still wear the jacket: torso %s -> %s -> %s"):format(m0, m,
-                m:find("Jacket") and "PASS" or "FAIL"))
+            local skin = safe(function() return dnValid(me.Torso:GetSkeletalMeshAsset()) end, true)
+            alog(("CL RESULT(client) I still wear the jacket: torso %s -> %s, bare chest under it: %s -> %s"):format(m0, m,
+                tostring(skin), (m:find("Jacket") and not skin) and "PASS" or "FAIL"))
         end)
     end
     A.wellClient = function()
