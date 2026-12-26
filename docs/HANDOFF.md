@@ -1809,3 +1809,6 @@ speed x this or the previous frame time (the car runs one frame behind).
 Afterwards `door` failed once: the joiner opened a door 1 s before its class was hooked
 (retry was every 5 s), so the host never heard of it. Hooks are now tried twice a second,
 each half once (`DR.half`).
+
+- Released 2026-12-26 as 0.1.22-beta on Nexus (md5 a9180496..., 0.1.21 archived, new page
+  description) and in #surroundead-releases with the ping, on Mason's go.
