@@ -5180,6 +5180,32 @@ BD.PU.prompt = function(me)
     BD.PU.cleared = (BD.PU.cleared or 0) + 1
     if BD.PU.cleared <= 5 then log("BD: cleared the leftover prompt") end
 end
+-- Chopping. A joiner's axe swing runs on both PCs, and each one gives the wood
+-- (rock, scrap) to its own player: the joiner's copy reaches the host through
+-- BD.addedHere, and the host got a share it never worked for. So when the host is
+-- given material in the moment a joiner's tool hit something, take it back.
+BD.HV = { mine = 0, theirs = 0, gives = { DA_WoodenLog = true, DA_Rock = true, DA_ScrapMetal = true, DA_HighQualityMetal = true } }
+BD.HV.hook = function()
+    local cls = "/Game/Inventory/Items/Pickups/Weapons/Melee/BP_MeleePickup.BP_MeleePickup_C:"
+    local fn = StaticFindObject(cls .. "HitFoliageTree")
+    if not dnIsHost() or not dnValid(fn) or BD.HV.ok == fn:GetAddress() then return end
+    BD.HV.ok = fn:GetAddress()
+    local t = {}
+    for _, n in ipairs({ "HitFoliageTree", "HitFoliageRock", "HitObjectWorld" }) do
+        t[#t + 1] = tostring((pcall(RegisterHook, cls .. n, function(ctx)
+            local o = safe(function() return ctx:get():GetOwner() end, nil)
+            if not dnValid(o) or className(o) ~= "BP_PlayerCharacter_C" then return end
+            if o:IsLocallyControlled() then BD.HV.mine = os.clock() else BD.HV.theirs = os.clock() end
+        end)))
+    end
+    log("PJ: chopping hooks -> " .. table.concat(t, " "))
+end
+BD.HV.check = function(l)
+    -- the wood comes 0.2 s after the last hit
+    if math.abs(l.t - BD.HV.theirs) > 0.5 or math.abs(l.t - BD.HV.mine) < 0.5 or not (dnValid(l.p) and dnValid(l.da)) then return end
+    log(("PJ: a joiner chopped %s x%d and I got some too, taken back from my %s"):format(
+        bdPath(l.da):match("([%w_]+)$") or "?", l.n, tostring(BD.PU.take(l))))
+end
 BD.PU.hook = function()
     local cls = "/Game/Blueprints/BuildingSystem/Actors/Buildable_MASTER.Buildable_MASTER_C:"
     local fn = StaticFindObject(cls .. "OnServerExecuteInteract")
@@ -5200,8 +5226,15 @@ BD.PU.hook = function()
             end)
             return
         end
-        BD.PU.last = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o,
+        local l = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o,
             added = safe(function() return added:get() end, true) ~= false }
+        BD.PU.last = l
+        if dnIsHost() and dnValid(l.da) and BD.HV.gives[bdPath(l.da):match("([%w_]+)$") or ""] then
+            gameDelay(100, function()
+                local good, e = pcall(BD.HV.check, l)
+                if not good then log("PJ: " .. tostring(e):sub(1, 200)) end
+            end)
+        end
     end)
     local ok2 = pcall(RegisterHook, cls .. "Pickup", function() BD.PU.picked = os.clock() end)
     -- hooks run when a function ends, so by now both of the above are done
@@ -5218,9 +5251,8 @@ BD.PU.hook = function()
     end)
     log(("BD: placed-item pickup hooks -> %s %s %s"):format(tostring(ok1), tostring(ok2), tostring(ok3)))
 end
-BD.PU.give = function(who, l)
-    if not (dnValid(who) and dnValid(l.p) and dnValid(l.da)) then return end
-    local name, want, jig = bdPath(l.da):match("([%w_]+)$") or "?", l.da:GetAddress(), l.p.BP_JigMultiplayer
+BD.PU.take = function(l)
+    local want, jig = l.da:GetAddress(), l.p.BP_JigMultiplayer
     -- take it from the host first: out of the inventory, or with full pockets
     -- off the ground at the host's feet, where the game drops it
     local from
@@ -5242,6 +5274,11 @@ BD.PU.give = function(who, l)
         end
         if best and pcall(function() best:K2_DestroyActor() end) then from = "feet" end
     end
+    return from
+end
+BD.PU.give = function(who, l)
+    if not (dnValid(who) and dnValid(l.p) and dnValid(l.da)) then return end
+    local name, from = bdPath(l.da):match("([%w_]+)$") or "?", BD.PU.take(l)
     if not from then log("BD: a joiner picked up a placed " .. name .. ", but I can't find it on the host"); return end
     BD.PJ.giveBack(who, { { da = l.da, n = l.n } })   -- lands at their feet if they have no room
     log(("BD: a joiner picked up a placed %s, moved it from the host's %s to them"):format(name, from))
@@ -5348,6 +5385,17 @@ BD.addedHere = function(jig, da, n, t)
                 w:RemoveFromJSIParent({})
             end)
             if ok then off = off + 1 else err = tostring(e) end
+        end
+    end
+    -- no room: this game dropped it, but only this game knows about that one
+    if off == 0 then
+        local m = me:K2_GetActorLocation()
+        for _, c in ipairs(safe(function() return FindAllOf("BP_JigPickupComponent_C") end, nil) or {}) do
+            local o = dnValid(c) and safe(function() return c.ItemDataAsset:GetAddress() end, 0) == want and safe(function() return c:GetOwner() end, nil)
+            if dnValid(o) and safe(function() return o:HasAuthority() end, false) and safe(function() return o:GetGameTimeSinceCreation() end, 99) < 1 then
+                local q = o:K2_GetActorLocation()
+                if (q.X - m.X)^2 + (q.Y - m.Y)^2 < 400 * 400 and pcall(function() o:K2_DestroyActor() end) then err = "and one off the ground " end
+            end
         end
     end
     local sent = bdForward(me, me.BP_JigMultiplayer, { A = BD.ADD, B = bdHash(bdPath(da)), C = n, D = 0 })
@@ -5611,6 +5659,7 @@ BD.RL.hook = function()
 end
 BD.gearTick = function()
     pcall(BD.PU.hook)
+    pcall(BD.HV.hook)
     pcall(BD.RL.hook)
     if dnIsHost() then pcall(BD.MK.tick); return end
     if not BD.talkOver then
