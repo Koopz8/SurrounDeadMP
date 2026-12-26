@@ -1806,4 +1806,6 @@ Per-frame measuring: hook the local character's ReceiveTick, compare each step w
 speed x this or the previous frame time (the car runs one frame behind).
 
 **Suite on the final code (2026-12-26):** 15 of 15 on the first run, code of 784d067.
-Only the version number changed after it.
+Afterwards `door` failed once: the joiner opened a door 1 s before its class was hooked
+(retry was every 5 s), so the host never heard of it. Hooks are now tried twice a second,
+each half once (`DR.half`).

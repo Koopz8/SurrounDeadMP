@@ -4718,7 +4718,9 @@ gameLoop(250, function()
         local DRm = CS.DR
         if DRm then
             DRm.ht = (DRm.ht or 0) + 1
-            if DRm.ht % 20 == 1 then pcall(DRm.hook) end
+            -- twice a second: a door opened before its kind was hooked never reached
+            -- the host, and that used to take up to 5 s
+            if DRm.ht % 2 == 1 then pcall(DRm.hook) end
             if dnIsHost() then pcall(DRm.hostTick) end
         end
         local BDm = CS.BD
@@ -4887,16 +4889,19 @@ local function drHook()
                 DR.tries[cn] = (DR.tries[cn] or 0) + 1
                 local got, errs = {}, {}
                 -- joiner side: a door toggled here -> ask the host to toggle its copy
-                local ok1, e1 = pcall(function()
+                -- (each half once: a refused half is tried again, the other isn't doubled)
+                DR.half = DR.half or {}
+                local ok1, e1 = DR.half[cn .. 1] or pcall(function()
                     RegisterHook(base .. ":Event_Door", function(ctx)
                         if dnIsHost() or DR.applying then return end
                         local a = safe(function() return ctx:get() end, nil)
                         if dnValid(a) then pcall(drForward, a) end
                     end)
                 end)
+                DR.half[cn .. 1] = ok1
                 if ok1 then got[#got + 1] = "Event_Door" else errs[#errs + 1] = tostring(e1) end
                 -- host side: a forwarded toggle arrives
-                local ok2, e2 = pcall(function()
+                local ok2, e2 = DR.half[cn .. 2] or pcall(function()
                     RegisterHook(base .. ":OnServerExecuteInteract", function(ctx, option, by, payload)
                         if not dnIsHost() then return end
                         local a = safe(function() return ctx:get() end, nil)
@@ -4912,9 +4917,10 @@ local function drHook()
                         gameDelay(2500, function() pcall(DR.nudge, a) end)
                     end)
                 end)
+                DR.half[cn .. 2] = ok2
                 if ok2 then got[#got + 1] = "OnServerExecuteInteract" else errs[#errs + 1] = tostring(e2) end
-                if #got == 2 or DR.tries[cn] >= 5 then DR.hookedCls[cn] = true end
-                if #got == 2 or DR.tries[cn] == 1 or DR.tries[cn] >= 5 then
+                if #got == 2 or DR.tries[cn] >= 60 then DR.hookedCls[cn] = true end
+                if #got == 2 or DR.tries[cn] == 1 or DR.tries[cn] >= 60 then
                     log(("DR: hooked %s: %s%s"):format(cn, #got > 0 and table.concat(got, ", ") or "nothing",
                         #errs > 0 and (" (err: " .. errs[1]:sub(1, 120) .. ")") or ""))
                 end
