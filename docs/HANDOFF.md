@@ -1866,3 +1866,5 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
 - Fridges only show food and drink: rags in a fridge are invisible for the host too.
 - Test tools: sdmp.ps1 clears the test joiner's sdmp_world_* before each test.
 - Suite with all of this (2026-12-26): 15 of 15 on the first run, no "GH:" removals in it.
+- Released 2026-12-26 as 0.1.24-beta on Nexus (md5 4dc2d28c..., 0.1.23 archived) and in
+  #surroundead-releases, on Mason's go.
