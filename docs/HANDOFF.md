@@ -1667,3 +1667,62 @@ right on joining. Said to be 0.1.20, but both logs say 0.1.19-beta: **check the
   10 conversations with real keys at 40 ms each way, 9 of them over a leftover.
 - Testing traders: aim from the camera, wait for the choices to show (greetings
   differ in length), and the shop's items need ~3 s to load.
+
+## 0.1.21 work: all reports on 0.1.20-beta (2026-12-25)
+
+Reports by SrKWaLLa and O-Bruto 2.0 (the brothers), ShariDC and op142. Every
+one was tried on the 9900K with two games; not recreated means just that.
+
+**Why joiners keep breaking (new rules):**
+- `MainJigContainers`, `GetEquippedInfoBySlot` and `PJ.contents` are filled on the
+  host only. On a joiner read the `JSI_Slot_C` widgets. Lockpick count, weapon
+  condition and the joiner's own punch ("Item durability too low" with bare hands,
+  because the empty id gave 0) all came from this.
+- What the joiner's game decides on a key press is one round trip early: arm
+  pose (`BD.WS.pose`) and the green hotbar icon (`BD.WS.green`) showed the
+  previous state. Set them from `GetCurrentActiveWeapon` afterwards.
+- `Client_UpdateOxygenUI(PK.OXY - (k * 1000000 + v))` carries host numbers to a
+  joiner. Used k: 86 air drops, 87 camps, 88 hidden, 89 infection, 90 level,
+  91-96 weather, 97 XP, 98 throwables, 99 vehicles.
+- A removed actor stays `IsValid` at 0,0,0 until garbage collection: use
+  `BD.here(a)` (`bActorIsBeingDestroyed`). Never iterate `FindAllOf("Actor")`.
+  `pcall` doesn't catch native crashes: `dnValid` before `GetFName`.
+- Blueprint hooks run after the function; only native hooks can change params.
+- main.lua is at the 200-local limit. New state goes on the `BD.*` tables.
+
+**Fixed:**
+- *Camps and events* (`BD.PF`): 103 `BP_PrefabSpawner(_Dynamic)` spots roll their
+  chance on each machine, so 7 of 17 sites matched. The host sends the winning
+  spots; the joiner makes missing ones and removes its own. Event started
+  mid-game shows on the joiner within ~5 s. The game shows event markers only to
+  a player with a GPS. A quest marker sits ~27 m apart (random per machine), left.
+- *Places on the map:* 190 `BP_POIManager_C` had no marker on the joiner. Marker
+  widgets of the dead body are gone after a respawn: `BD.PF.markTick` adds them.
+- *Air drops* (`BD.AD`): plane and crates replicate, but each machine lets the
+  crate fall by itself, up to 25 m apart. The host sends where it lies. Testing:
+  `SpawnAirdrop` needs `DaysSurvived` (60 is enough), the plane takes ~100 s.
+- *Made items* (`BD.addedHere`): `JigTryAddItemSomewhere` on a joiner makes a new
+  slot only when there is no stack yet. The old code took "a slot with enough of
+  it" off the screen, so the real stack vanished while the host kept counting it.
+  Now only slots made during the call go (`BD.born`). Likely behind SrKWaLLa's
+  broken cloth; the flashing itself was never seen.
+- *Level:* death costs one level and all XP, for the host too. The guard lets one
+  level pass ("PERK: died") and puts bigger drops back.
+- *Quest bandits twice* (`ZA.ownSweep`), *looping reload and seated look*
+  (montage stop sent on), *stuck in the truck* (blocked doors),
+  *gray screen and bleeding after revive*, *Tab menu and old HUD after a death*,
+  *GPS*, *shared map markers*, *shop mouse*, *lockpicks*, *placed items*,
+  *infection bar*, *shake*, *crawlers thrown out of the ground*, *missing HUD*
+  (put back in ~8 s).
+
+**Not recreated:** host crash at the end of the laptop bandit quest (6 finished
+quests; needs ShariDC's `Saved\Crashes` folder), bodies vanishing (12 kills
+watched, all stayed), op142's second car (8 orders; one possible cause fixed),
+cleared infestations coming back.
+
+**Testing notes:** a knife swings only while the right mouse button is held, bare
+hands without it (and do no damage, for the host either). A joiner's level is
+restored ~14 s after joining. `JigTryAddItemSomewhere` from Lua:
+`(ctx, item, count, false, {}, {}, {})`. `sdmp_party_quests.txt` keeps quests
+between runs, delete it before quest tests. K2_TeleportTo fails when something is
+in the way; `K2_SetActorLocation(loc, false, {}, true)` on the host works.
