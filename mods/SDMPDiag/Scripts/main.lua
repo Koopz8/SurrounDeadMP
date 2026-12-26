@@ -4901,6 +4901,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
+    if u.A == BD.MK.TAG then gameDelay(50, function() pcall(BD.MK.rx, u) end); return end
     if u.A == BD.PK_SKILL or u.A == BD.PK_TREE then
         local ok, err = pcall(PK.rx, who, u)
         if not ok then log("PK: " .. tostring(err):sub(1, 150)) end
@@ -5233,6 +5234,60 @@ BD.OWN.gps = function()
     end
     return BD.OWN.gpsOn
 end
+-- Map markers. A joiner's double-click makes one on the host, but only the
+-- host's map got it, and the joiner only hears of actors close to them. So
+-- both players see each other's markers, and either can remove one.
+BD.MK = { TAG = 0x53444D4B, done = {}, W = "/Game/Blueprints/MinimapSystem/Blueprints/Widget/Markers/W_PlayerMarker.W_PlayerMarker_C:OnMouseButtonDoubleClick" }
+BD.MK.tick = function(me)
+    local host = dnIsHost()
+    local mm = safe(function() return me.MinimapSystemComponent end, nil)
+    local mw = dnValid(mm) and safe(function() return mm.MapWidget end, nil)
+    for _, a in ipairs(safe(function() return FindAllOf("BP_PlayerMarker_C") end, nil) or {}) do
+        if BD.here(a) then
+            if host then
+                if safe(function() return a.bAlwaysRelevant end, true) == false then
+                    pcall(function() a.bAlwaysRelevant = true; a:ForceNetUpdate() end)
+                end
+            elseif dnValid(mw) and BD.MK.done[a:GetAddress()] ~= mw:GetAddress() then
+                BD.MK.done[a:GetAddress()] = mw:GetAddress()
+                -- its own looks don't travel: use the ones picked on this map
+                local ok = pcall(function() mm["Add Player Marker"](mm, mm.DefaultPlayerMarkerData, a, {}) end)
+                log("MAP: put a marker on my map -> " .. tostring(ok))
+            end
+        end
+    end
+    if host then return end
+    for _, w in ipairs(safe(function() return FindAllOf("W_PlayerMarker_C") end, nil) or {}) do   -- the host removed it
+        if dnValid(w) and not BD.here(safe(function() return w["Target Actor"] end, nil)) then pcall(function() w:RemoveFromParent() end) end
+    end
+    if BD.MK.hooked or not dnValid(StaticFindObject(BD.MK.W)) then return end
+    BD.MK.hooked = true
+    local ok = pcall(RegisterHook, BD.MK.W, function(ctx)
+        pcall(function()
+            local w = ctx:get()
+            local a = w["Target Actor"]
+            if not dnValid(a) then return end
+            local l = a:K2_GetActorLocation()
+            local my = dnLocalPC().Pawn
+            pcall(function() my.MinimapSystemComponent["Remove Player Marker"](my.MinimapSystemComponent, a) end)
+            pcall(function() w:RemoveFromParent() end)
+            log("MAP: removed a marker, told the host -> " .. tostring(bdForward(my, my.BP_JigMultiplayer, { A = BD.MK.TAG, B = 0, C = bdI32(l.X), D = bdI32(l.Y) })))
+        end)
+    end)
+    log("MAP: marker hook -> " .. tostring(ok))
+end
+BD.MK.rx = function(u)
+    local mm = safe(function() return dnLocalPC().Pawn.MinimapSystemComponent end, nil)
+    for _, a in ipairs(safe(function() return FindAllOf("BP_PlayerMarker_C") end, nil) or {}) do
+        local l = BD.here(a) and safe(function() return a:K2_GetActorLocation() end, nil)
+        if l and math.abs(l.X - u.C) < 50 and math.abs(l.Y - u.D) < 50 then
+            if dnValid(mm) then pcall(function() mm["Remove Player Marker"](mm, a) end) end
+            if BD.here(a) then pcall(function() a:K2_DestroyActor() end) end
+            log("MAP: a joiner removed a marker")
+            return
+        end
+    end
+end
 BD.OWN.hook = function()
     if not BD.OWN.gpsOk and dnValid(StaticFindObject("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:IsGPSEquipped?")) then
         BD.OWN.gpsOk = true
@@ -5352,7 +5407,7 @@ end
 BD.gearTick = function()
     pcall(BD.PU.hook)
     pcall(BD.RL.hook)
-    if dnIsHost() then return end
+    if dnIsHost() then pcall(BD.MK.tick); return end
     if not BD.talkOver then
         BD.talkOver = true
         local ok = pcall(RegisterHook, "/Script/Narrative.NarrativeComponent:ClientExitDialogue", function()
@@ -5378,6 +5433,7 @@ BD.gearTick = function()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
     pcall(BD.PU.prompt, me)
+    pcall(BD.MK.tick, me)
     if not BD.durHooked and dnValid(StaticFindObject(BD_JIG .. "GetDurability")) then
         BD.durHooked = true
         local ok, err = pcall(RegisterHook, BD_JIG .. "GetDurability", function(ctx, uid, dur)
@@ -6203,7 +6259,7 @@ end
 --                      on the real vehicle, whose movement replicates back
 --   joiner gets out -> "SDVX"; the host unseats them by the driver door
 BD.VEH_IN, BD.VEH_OUT, BD.VEH_INPUT = 0x53445645, 0x53445658, 0x53445649
-BD.vh = { seat = {}, keys = {}, ghost = {} }
+BD.vh = { seat = {}, keys = {} }
 BD.vehMove = function(v)
     return safe(function() return v.VehicleMovementComponent end, nil) or safe(function() return v:GetVehicleMovementComponent() end, nil)
 end
@@ -6341,8 +6397,9 @@ BD.vehCars = function()
     local now = os.clock()
     if now - (BD.vh.carsAt or -10) > 2 then
         BD.vh.carsAt, BD.vh.cars = now, {}
+        local host = dnIsHost()
         for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
-            if BD.here(v) and not BD.vh.ghost[v:GetAddress()] then BD.vh.cars[#BD.vh.cars + 1] = { v = v, h = bdHash(className(v)) % 9 } end
+            if BD.here(v) and (host or safe(function() return v:GetLocalRole() end, 0) ~= 3) then BD.vh.cars[#BD.vh.cars + 1] = { v = v, h = bdHash(className(v)) % 9 } end
         end
     end
     return BD.vh.cars
@@ -7476,13 +7533,13 @@ end
 BD.vehGhosts = function()
     if dnIsHost() then return end
     for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
-        if dnValid(v) and not BD.vh.ghost[v:GetAddress()] and safe(function() return v:GetLocalRole() end, 0) == 3 then
-            BD.vh.ghost[v:GetAddress()] = true
+        -- by what it is, not by a list of addresses: a car that spawns later can get
+        -- the address of a hidden one that's gone, and was left standing there
+        if BD.here(v) and safe(function() return v:GetLocalRole() end, 0) == 3 and safe(function() return v.bHidden end, false) ~= true then
             if BD.vh.mine == v then BD.vh.mine = nil end
             pcall(function() v:SetActorHiddenInGame(true) end)
             pcall(function() v:SetActorEnableCollision(false) end)
             pcall(function() v:SetActorTickEnabled(false) end)
-            BD.vh.ghosts = (BD.vh.ghosts or 0) + 1
             local l = safe(function() return v:K2_GetActorLocation() end, { X = 0, Y = 0 })
             log(("VH: hid our own copy of %s at %.0f,%.0f (only the host's vehicles are real)"):format(className(v), l.X, l.Y))
         end
