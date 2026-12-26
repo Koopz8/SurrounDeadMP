@@ -5125,6 +5125,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.MHIT then gameDelay(1, function() local ok, e = pcall(BD.WS.meleeRx, who, u); if not ok then log("WPN: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.INF.TAG then gameDelay(1, function() local ok, e = pcall(BD.INF.rx, who, u); if not ok then log("INF: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
+    if u.A == BD.SC.TAG then gameDelay(1, function() local ok, e = pcall(BD.SC.rx, who, u); if not ok then log("SC: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.LT.TAG then pcall(BD.LT.told, who, u); return end
     if u.A == BD.CR.TAG then gameDelay(50, function() local ok, e = pcall(BD.CR.redo, who); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
@@ -5320,6 +5321,85 @@ BD.HV.check = function(l)
     log(("PJ: a joiner chopped %s x%d and I got some too, taken back from my %s"):format(
         bdPath(l.da):match("([%w_]+)$") or "?", l.n, tostring(BD.PU.take(l))))
 end
+-- Wrecked cars. "Salvaged?" is set only on the machine of whoever took the
+-- scrap, so the other player could take it again. The host keeps score: the
+-- first one marks the wreck for everyone, a second one gives the scrap back.
+-- The mark is the wreck's Owner (the game state), which the game sends to
+-- joiners by itself, also to one who arrives later.
+BD.SC = { TAG = 0x53445343, list = {}, n = 0, CLS = "/Game/Blueprints/Other/HarvestableObjects/BP_HarvestableObject_ScrapMetal.BP_HarvestableObject_ScrapMetal_C" }
+BD.SC.marked = function(w) return dnValid(safe(function() return w:GetOwner() end, nil)) end
+BD.SC.hook = function()
+    local fn = StaticFindObject(BD.SC.CLS .. ":OnExecuteInteract")
+    if not dnValid(fn) or BD.SC.ok == fn:GetAddress() then return end
+    -- refused while the class is just loading: the next tick tries again
+    if BD.SC.try == fn:GetAddress() then BD.SC.tries = BD.SC.tries + 1 else BD.SC.try, BD.SC.tries = fn:GetAddress(), 1 end
+    if BD.SC.tries > 60 then return end
+    local ok = pcall(RegisterHook, BD.SC.CLS .. ":OnExecuteInteract", function(ctx, by)
+        local p = safe(function() return by:get() end, nil)
+        if dnValid(p) and safe(function() return p:IsLocallyControlled() end, false) then BD.SC.last, BD.SC.at = ctx:get(), os.clock() end
+    end)
+    if ok then BD.SC.ok = fn:GetAddress() end
+    if ok or BD.SC.tries == 60 then log(("SC: wrecked car hook -> %s (try %d)"):format(tostring(ok), BD.SC.tries)) end
+end
+-- this machine's player was just given scrap: was it from a wreck?
+BD.SC.check = function(l)
+    local w = BD.SC.last
+    if not w or os.clock() - BD.SC.at > 12 or not dnValid(w) or safe(function() return w["Salvaged?"] end, false) ~= true then return end
+    BD.SC.last = nil
+    if dnIsHost() then BD.SC.claim(w, l); return end
+    local q = w:K2_GetActorLocation()
+    bdForward(l.p, l.p.BP_JigMultiplayer, { A = BD.SC.TAG, B = math.floor(q.X + 0.5), C = math.floor(q.Y + 0.5), D = l.n })
+end
+-- host: l = { p = who, da = scrap, n = how much }
+BD.SC.claim = function(w, l)
+    local who = l.p:IsLocallyControlled() and "I" or "a joiner"
+    if not BD.SC.marked(w) then
+        w["Salvaged?"] = true
+        local gs = UEHelpers.GetWorld().GameState
+        w:SetOwner(gs)
+        pcall(function() w:FlushNetDormancy() end)
+        pcall(function() w:ForceNetUpdate() end)
+        log(("SC: %s salvaged a wrecked car (scrap x%d), it is empty for everyone now"):format(who, l.n))
+        return
+    end
+    -- both held the key at the same time. A joiner's scrap takes a moment to get here
+    local function try(k)
+        if not (dnValid(l.p) and dnValid(l.da)) then return end
+        local from = BD.PU.take(l)
+        if not from and k < 5 then gameDelay(700, function() pcall(try, k + 1) end); return end
+        log(("SC: %s salvaged a car that was already empty, scrap x%d taken back from %s"):format(who, l.n, tostring(from)))
+    end
+    try(1)
+end
+BD.SC.rx = function(who, u)
+    for _, w in ipairs(safe(function() return FindAllOf("BP_HarvestableObject_ScrapMetal_C") end, nil) or {}) do
+        if BD.here(w) then
+            local q = w:K2_GetActorLocation()
+            if math.abs(q.X - u.B) < 30 and math.abs(q.Y - u.C) < 30 then
+                local p = "/Game/Inventory/Items/DataAssets/CraftingMaterials/Resources/DA_ScrapMetal.DA_ScrapMetal"
+                BD.SC.claim(w, { p = who, da = StaticFindObject(p), n = u.D, added = true })
+                return
+            end
+        end
+    end
+    log("SC: a joiner salvaged a car I can't find")
+end
+-- joiner: wrecks the host has marked are empty here too
+BD.SC.tick = function()
+    BD.SC.n = BD.SC.n + 1
+    if BD.SC.n % 8 == 1 then BD.SC.hook() end
+    if dnIsHost() then return end
+    if BD.SC.n % 40 == 1 then BD.SC.list = safe(function() return FindAllOf("BP_HarvestableObject_ScrapMetal_C") end, nil) or {} end
+    -- a few at a time
+    for i = BD.SC.n % 8 + 1, #BD.SC.list, 8 do
+        local w = BD.SC.list[i]
+        if dnValid(w) and BD.SC.marked(w) and w["Salvaged?"] ~= true then
+            w["Salvaged?"] = true
+            BD.SC.got = (BD.SC.got or 0) + 1
+            if BD.SC.got <= 5 then log("SC: a wrecked car was already salvaged, empty here too") end
+        end
+    end
+end
 BD.PU.hook = function()
     local cls = "/Game/Blueprints/BuildingSystem/Actors/Buildable_MASTER.Buildable_MASTER_C:"
     local fn = StaticFindObject(cls .. "OnServerExecuteInteract")
@@ -5343,6 +5423,7 @@ BD.PU.hook = function()
         local l = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o,
             added = safe(function() return added:get() end, true) ~= false }
         BD.PU.last = l
+        if BD.SC.last then gameDelay(100, function() local good, e = pcall(BD.SC.check, l); if not good then log("SC: " .. tostring(e):sub(1, 200)) end end) end
         if dnIsHost() and dnValid(l.da) and BD.HV.gives[bdPath(l.da):match("([%w_]+)$") or ""] then
             gameDelay(100, function()
                 local good, e = pcall(BD.HV.check, l)
@@ -5841,6 +5922,7 @@ BD.gearTick = function()
 end
 gameLoop(1000, function() pcall(BD.gearTick) end)
 gameLoop(150, function()
+    pcall(BD.SC.tick)
     local ok, err = pcall(BD.LT.tick)
     if not ok and not BD.LT.err then BD.LT.err = true; log("LT: " .. tostring(err):sub(1, 200)) end
 end)

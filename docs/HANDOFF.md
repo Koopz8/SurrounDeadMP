@@ -1815,3 +1815,18 @@ each half once (`DR.half`).
 
 - Released 2026-12-26 as 0.1.22-beta on Nexus (md5 a9180496..., 0.1.21 archived, new page
   description) and in #surroundead-releases with the ping, on Mason's go.
+
+## After 0.1.22: zombiegames / Mekutama's report (2026-12-26)
+
+Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said which).
+
+- **Double scrap from wrecked cars:** recreated on 0.1.22. `BP_HarvestableObject_ScrapMetal_C`
+  sets `Salvaged?` only on the machine that did it. `BD.SC`: the host marks the wreck by
+  setting its Owner to the game state (the game replicates that, late joiners too), and a
+  joiner reports its salvage ("SDSC", X/Y, count). If both held F at once, the second one's
+  scrap is taken back. Tested: host first, friend first, host second in a forced race.
+  The class refuses hooks for a moment while loading, so the hook is retried.
+- **Bodies of the host's kills missing for the friend:** NOT recreated on 0.1.22: 80 kills by
+  script (close, 140/200/400 m from the friend, a tight crowd) and 7 with a real baseball bat,
+  every body was there for the friend, also minutes later.
+- **Flashlight:** fixed in 0.1.22 (`BD.LT`).
