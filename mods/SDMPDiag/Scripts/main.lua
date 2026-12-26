@@ -5190,7 +5190,16 @@ BD.PU.hook = function()
     local ok1 = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count, _, added)
         local j = safe(function() return comp:get() end, nil)
         local o = dnValid(j) and safe(function() return j:GetOwner() end, nil)
-        if not dnValid(o) or not safe(function() return o:IsLocallyControlled() end, false) then return end
+        if not dnValid(o) then return end
+        if not safe(function() return o:IsLocallyControlled() end, false) then
+            if not dnIsHost() then return end
+            local d, n = safe(function() return item:get() end, nil), math.max(1, tonumber(safe(function() return count:get() end, 1)) or 1)
+            gameDelay(100, function()
+                local good, e = pcall(BD.addedFor, j, d, n)
+                if not good then log("PJ: " .. tostring(e):sub(1, 200)) end
+            end)
+            return
+        end
         BD.PU.last = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o,
             added = safe(function() return added:get() end, true) ~= false }
     end)
@@ -5345,6 +5354,34 @@ BD.addedHere = function(jig, da, n, t)
     log(("PJ: got %s x%d in my own game only - asked the host for it -> %s (%d slot(s) off my screen %s)"):format(
         bdPath(da):match("([%w_]+)$") or "?", n, tostring(sent), off, err:sub(1, 100)))
 end
+-- The same function running on the host for a joiner (filling a bottle at a
+-- well) says "added", but the item lands on the ground at the HOST's feet.
+-- So look for that fresh drop and give it to the joiner instead.
+BD.addedFor = function(jig, da, n)
+    if not dnIsHost() or not (dnValid(jig) and dnValid(da)) then return end
+    local who = safe(function() return jig:GetOwner() end, nil)
+    if not dnValid(who) or className(who) ~= "BP_PlayerCharacter_C" or safe(function() return who:IsLocallyControlled() end, true) then return end
+    local me = safe(function() return dnLocalPC().Pawn:K2_GetActorLocation() end, nil)
+    if not me then return end
+    local want, best, bd = da:GetAddress(), nil, 400 * 400
+    for _, c in ipairs(safe(function() return FindAllOf("BP_JigPickupComponent_C") end, nil) or {}) do
+        local o = dnValid(c) and safe(function() return c.ItemDataAsset:GetAddress() end, 0) == want and safe(function() return c:GetOwner() end, nil)
+        if dnValid(o) and not BD.addTook[o:GetAddress()] and not safe(function() return o.bActorIsBeingDestroyed end, true)
+           and safe(function() return o:GetGameTimeSinceCreation() end, 99) < 1 then
+            local q = o:K2_GetActorLocation()
+            local r = (q.X - me.X)^2 + (q.Y - me.Y)^2
+            if r < bd then best, bd = o, r end
+        end
+    end
+    if not best then return end   -- it really did go to them
+    local name, a = bdPath(da):match("([%w_]+)$") or "?", best:GetAddress()
+    BD.addTook[a] = true
+    gameDelay(3000, function() BD.addTook[a] = nil end)
+    local got = BD.PJ.giveBack(who, { { da = da, n = n } }) > 0
+    if got then pcall(function() best:K2_DestroyActor() end) end
+    log(("PJ: a joiner's %s x%d landed at the host's feet, moved it to them -> %s"):format(name, n, tostring(got)))
+end
+BD.addTook = {}
 BD.addRx = function(who, u)
     local da, n = BD.daByHash(u.B), math.max(1, math.min(100, u.C))
     if not dnValid(da) then log(("PJ: can't find the item a joiner made (hash %d)"):format(u.B)); return end
