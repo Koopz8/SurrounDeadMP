@@ -2408,6 +2408,7 @@ pcall(function()
         if not idx then return end   -- not an attack (hit reaction, death...)
         local k = z:GetAddress()
         ZA.cnt[k] = 1 - (ZA.cnt[k] or 0)
+        ZA.swungAt[k] = os.clock()
         local v = ZA.pack(z, ZA.cnt[k] * 500 + idx)
         pcall(function() z.AnimRootMotionTranslationScale = v end)
         pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
@@ -2468,6 +2469,78 @@ function zaLow(z)
 end
 function zaBase(z)
     return zaLow(z) and 3000 or 1000
+end
+-- Special zombies (acidic, grenadier, radiated, screamer, sprinter) are rolled
+-- by each machine too. So the joiner's special ones were other zombies than the
+-- host's, and when a real one blew up the joiner saw a body fall over. Montage
+-- indexes above 16 don't exist: the host sends 16 + the kind there while the
+-- zombie isn't swinging, joiners roll nothing and dress up the same zombie.
+ZA.KINDS = { "Archetype_Acidic", "Archetype_Grenadier", "Archetype_UltraRadiated", "Archetype_Screamer", "Archetype_Sprinter" }
+ZA.BOOM = { "Event_SpecialDeath", "GrenadierDeath" }   -- what the first two do when they die
+-- (A headshot stops the blast: then the host sends 16 + 15 with the death.)
+ZA.kind, ZA.jkind, ZA.swungAt = {}, {}, {}
+ZA.CLS = "/Game/AI/Zombies/BP_MasterZombie.BP_MasterZombie_C"
+ZA.nameOf = function(z) return safe(function() return z:GetFName():ToString() end, "?") end
+ZA.kindHook = function()
+    if ZA.kindHooked or not ZA.ok(StaticFindObject(ZA.CLS)) then return end
+    ZA.kindHooked = true
+    local n = 0
+    for i, f in ipairs(ZA.KINDS) do
+        if pcall(RegisterHook, ZA.CLS .. ":" .. f, function(ctx)
+            local z = safe(function() return ctx:get() end, nil)
+            if ZA.ok(z) then ZA.kind[z:GetAddress()] = { i = i, name = ZA.nameOf(z) } end
+        end) then n = n + 1 end
+    end
+    for _, f in ipairs(ZA.BOOM) do
+        pcall(RegisterHook, ZA.CLS .. ":" .. f, function(ctx, hs)
+            local z = safe(function() return ctx:get() end, nil)
+            if not ZA.ok(z) or safe(function() return hs:get() end, false) ~= true then return end
+            local t = ZA.kind[z:GetAddress()]
+            if not t or t.hs or t.name ~= ZA.nameOf(z) then return end
+            local w = UEHelpers.GetWorld()
+            if not ZA.ok(w) or not ZA.ok(safe(function() return w.AuthorityGameMode end, nil)) then return end   -- host only
+            t.hs = true
+            local want = ZA.pack(z, 31)
+            pcall(function() z.AnimRootMotionTranslationScale = want end)
+            pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("AnimRootMotionTranslationScale")) end)
+            pcall(function() z:ForceNetUpdate() end)
+        end)
+    end
+    local ok = pcall(NotifyOnNewObject, ZA.CLS, function(z)
+        local w = UEHelpers.GetWorld()
+        if not ZA.ok(w) or ZA.ok(safe(function() return w.AuthorityGameMode end, nil)) then return end   -- joiners only
+        for _, c in ipairs({ "Crawler", "Sprinter", "UltraRadiated", "Acidic", "Grenadier", "Screamer" }) do
+            pcall(function() z[c .. "ArchetypeChance"] = 0.0 end)
+        end
+    end)
+    log(("ZA: special zombie hooks %d/%d, own rolls off as a joiner -> %s"):format(n, #ZA.KINDS, tostring(ok)))
+end
+-- host: the swing number to send now
+ZA.idle = function(z, swing)
+    local k = z:GetAddress()
+    local t = ZA.kind[k]
+    if t and t.hs and t.name == ZA.nameOf(z) then return 31 end
+    if not t or os.clock() - (ZA.swungAt[k] or -10) < 1.5 or t.name ~= ZA.nameOf(z) then return swing end
+    return (swing >= 500 and 500 or 0) + 16 + t.i
+end
+-- joiner: the host says what kind this one is
+ZA.dress = function(z, key, i)
+    local t = ZA.jkind[key]
+    if not ZA.KINDS[i] or (t and t.i == i and t.name == ZA.nameOf(z)) then return end
+    ZA.jkind[key] = { i = i, name = ZA.nameOf(z) }
+    if not zaHas(z, "AcidicArchetypeChance") then return end
+    local ok, err = pcall(function() z[ZA.KINDS[i]](z) end)
+    ZA.kindN = (ZA.kindN or 0) + 1
+    if ZA.kindN <= 5 or not ok then log(("ZA: %s is special like on the host: %s -> %s %s"):format(className(z), ZA.KINDS[i], tostring(ok), ok and "" or tostring(err):sub(1, 120))) end
+end
+ZA.boom = function(z, key, hs)
+    local t = ZA.jkind[key]
+    if not t or t.done or t.name ~= ZA.nameOf(z) then return end
+    t.done = true
+    local f = ZA.BOOM[t.i]
+    if not f then return end
+    local ok, err = pcall(function() z[f](z, hs) end)
+    log(("ZA: %s died%s, %s here too -> %s %s"):format(className(z), hs and " by a headshot" or "", f, tostring(ok), ok and "" or tostring(err):sub(1, 120)))
 end
 -- The signal, N in 1 + N * 2^-23 (exact in a float, and never more than 3.2 %):
 --   bits 0-4 montage index, 5 swing flip, 6 crawls, 7 marked,
@@ -2650,7 +2723,7 @@ function zaHostMarkCrawlers()
             pcall(ZA.keepBody, z)
             local v = safe(function() return z.AnimRootMotionTranslationScale end, nil)
             if type(v) == "number" then
-                local want = ZA.pack(z, (ZA.unpack(v)))
+                local want = ZA.pack(z, ZA.idle(z, (ZA.unpack(v))))
                 if math.abs(want - v) > 5e-8 then
                     pcall(function() z.AnimRootMotionTranslationScale = want end)
                     helper = helper or StaticFindObject("/Script/Engine.Default__NetPushModelHelpers")
@@ -2709,6 +2782,7 @@ local function zombieSwingMirror()
     local gm = safe(function() return world.AuthorityGameMode end, nil)
     local isHost = gm and safe(function() return gm:IsValid() end, false)
     ZA.tick = ZA.tick + 0.25
+    ZA.kindHook()
     ZA.st = ZA.st or { at = 0 }
     local st = ZA.st
     local report = ZA.tick >= st.at
@@ -2750,6 +2824,10 @@ local function zombieSwingMirror()
                 -- (a dead crawler's capsule is full height again: "standing it up"
                 -- put its body in the ground, and that shot it metres into the air)
                 if not dead then pcall(zaCrawlerFeet, z, key) end
+                if dead then
+                    local sv = safe(function() return z.AnimRootMotionTranslationScale end, nil)
+                    pcall(ZA.boom, z, key, type(sv) == "number" and ZA.unpack(sv) % 500 == 31)
+                end
                 if dead then pcall(ZA.fall, z, key); pcall(ZA.bodyWatch, z, key) elseif ZA.down then ZA.down[key] = nil; if ZA.bodyAt then ZA.bodyAt[key] = nil end end
                 local zl = safe(function() return z:K2_GetActorLocation() end, nil)
                 st.nz = st.nz + 1
@@ -2771,6 +2849,10 @@ local function zombieSwingMirror()
                     pcall(ZA.syncSize, z, zw, zh)
                     if zaHas(z, "DamageComponent") then pcall(ZA.syncHealth, z, hp or (base ~= 0 and 1 or nil)) end
                     local prev = ZA.last[key]
+                    if swing % 500 > 16 then
+                        if not dead then ZA.dress(z, key, swing % 500 - 16) end
+                        swing, prev = prev or -1, prev or -1
+                    end
                     ZA.last[key] = swing
                     if prev and swing ~= prev and swing > 0 and not dead then
                         local idx = swing % 500
