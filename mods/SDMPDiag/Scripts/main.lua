@@ -5137,7 +5137,9 @@ BD.condition = function(me, g)
         local o = {}
         pcall(function() me:GetCurrentActiveWeapon(o) end)
         local w = o.EquippedWeapon
-        da = dnValid(w) and safe(function() return w.BP_JigPickupComponent.ItemDataAsset:GetAddress() end, nil)
+        -- bare fists: nothing that wears out, but 0 stopped a joiner's punch
+        if not dnValid(w) then return 100.0 end
+        da = safe(function() return w.BP_JigPickupComponent.ItemDataAsset:GetAddress() end, nil)
         if not da then return nil end
     end
     local worn, any
@@ -6202,6 +6204,60 @@ BD.WS.pose = function()
     if BD.WS.poseC <= 5 then log(("WPN: arm pose was %d with %s, set %d -> %s"):format(cur, dnValid(w) and className(w) or "empty hands", want, tostring(ok))) end
 end
 gameLoop(100, function() pcall(BD.WS.pose) end)
+-- The green icon in the hotbar was one step behind for the same reason: green
+-- for the weapon that was just put away, white for the one in the hand.
+BD.WS.HB = { "Primary", "Secondary", "Sidearm", "Melee" }
+BD.WS.holds = function(box, da)
+    local l = safe(function() return box.ArrayOfItems end, nil)
+    for i = 1, l and safe(function() return #l end, 0) or 0 do
+        local w = safe(function() return l[i] end, nil)
+        if dnValid(w) and safe(function() return w.JigDataAsset:GetAddress() end, 0) == da then return true end
+    end
+    return false
+end
+BD.WS.green = function()
+    if dnIsHost() then return end
+    local pc = dnLocalPC()
+    local me = pc and safe(function() return pc.Pawn end, nil)
+    if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    local hud = safe(function() return me.InGameUI end, nil)
+    local a = {}
+    if not dnValid(hud) or not pcall(function() me:GetCurrentActiveWeapon(a) end) then return end
+    local w = a.EquippedWeapon
+    local da = dnValid(w) and safe(function() return w.BP_JigPickupComponent.ItemDataAsset:GetAddress() end, nil)
+    if dnValid(w) and not da then return end
+    local hits, sig = {}, tostring(da)
+    for _, n in ipairs(BD.WS.HB) do
+        local b = hud["JSIContainer_" .. n]
+        local c = dnValid(b) and safe(function() return b.ColorAndOpacity end, nil)
+        if c and c.R + c.B < 1.9 and c.G > 0.9 then sig = sig .. n end
+        if c and da and BD.WS.holds(b, da) then hits[#hits + 1] = n end
+    end
+    local want = hits[1]
+    if #hits > 1 then
+        -- two of the same: the one that is still on the back isn't it
+        local at = {}
+        pcall(function() me:GetAttachedActors(at, true, false) end)
+        for _, v in pairs(at) do
+            local o = safe(function() return v:get() end, v)
+            local k = dnValid(o) and safe(function() return o:GetAttachParentSocketName():ToString() end, "") or ""
+            if k:find("^" .. want) then want = hits[2]; break end
+        end
+    end
+    if sig == tostring(da) .. (want or "") then BD.WS.greenN = 0; return end
+    BD.WS.greenN = (BD.WS.greenN or 0) + 1
+    if BD.WS.greenN < 3 then return end
+    BD.WS.greenN = 0
+    local ok, err = true, nil
+    for _, n in ipairs(BD.WS.HB) do
+        local on = n == want
+        local good, e = pcall(function() hud["JSIContainer_" .. n]:SetColorAndOpacity({ R = on and 0.0 or 1.0, G = 1.0, B = on and 0.0 or 1.0, A = 1.0 }) end)
+        if not good then ok, err = false, e end
+    end
+    BD.WS.greenC = (BD.WS.greenC or 0) + 1
+    if BD.WS.greenC <= 5 then log(("WPN: hotbar marks %s -> %s %s"):format(want or "nothing", tostring(ok), tostring(err or ""):sub(1, 100))) end
+end
+gameLoop(100, function() pcall(BD.WS.green) end)
 -- Only the shooter's own game plays the shot. Everyone else gets the muzzle
 -- flash (MC_WeaponEffects) without a sound, so play the gun's own shot there.
 BD.WS.shot = function(ctx)
