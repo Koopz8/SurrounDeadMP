@@ -1715,8 +1715,12 @@ one was tried on the 9900K with two games; not recreated means just that.
   *infection bar*, *shake*, *crawlers thrown out of the ground*, *missing HUD*
   (put back in ~8 s).
 
-**Not recreated:** host crash at the end of the laptop bandit quest (6 finished
-quests; needs ShariDC's `Saved\Crashes` folder), bodies vanishing (12 kills
+**Not recreated:** host crash at the end of the laptop bandit quest. The host
+shot the last bandit on 0.1.20 in all three `EliminateBandits` quests (started with
+`BP_BountyQuestManager_C:CallRandomEvent`), also with four personal quests active
+and after truck rides: no crash at a quest's end. The quests give XP only.
+ShariDC's log has no "quest reward" line, so it crashed before the joiner's
+reward. Needs the host's `Saved\Crashes` folder. Also not recreated: bodies vanishing (12 kills
 watched, all stayed), op142's second car (8 orders; one possible cause fixed),
 cleared infestations coming back.
 
@@ -1726,3 +1730,10 @@ restored ~14 s after joining. `JigTryAddItemSomewhere` from Lua:
 `(ctx, item, count, false, {}, {}, {})`. `sdmp_party_quests.txt` keeps quests
 between runs, delete it before quest tests. K2_TeleportTo fails when something is
 in the way; `K2_SetActorLocation(loc, false, {}, true)` on the host works.
+Setting `BP_BountyQuestManager_C.Quests[i]` to a class that was unloaded crashes
+the game (a test mistake, seen once): load it and check `dnValid` first.
+
+**Suite on the final code (2026-12-25 evening):** 13 of 15 at first. `walk` ran
+while Steam installed a game (half the frames), and in `apart` the game's main menu
+never loaded on the host (17 actors, no `MenuWidget_C`, two reloads didn't help;
+also seen Dec 18 and 20). Both passed when run again.
