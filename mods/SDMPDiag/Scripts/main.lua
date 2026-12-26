@@ -4941,16 +4941,48 @@ end
 -- Picking up something that was placed: the host's game does it, and always puts
 -- the item in the host's own inventory. When a joiner pressed F, hand it over.
 BD.PU = {}
+-- joiner: the host removes the thing they picked up, and the "[F] Table" prompt
+-- stayed on the screen. Once a second: clear it when it has had nothing to point
+-- at for two looks in a row.
+BD.PU.prompt = function(me)
+    local h, w = BD.PU.helper, BD.PU.widget
+    if not dnValid(h) or safe(function() return h:GetOwner():GetAddress() end, 0) ~= me:GetAddress() then
+        h = nil
+        for _, x in ipairs(safe(function() return FindAllOf("BP_JigHelperComp_C") end, nil) or {}) do
+            if dnValid(x) and safe(function() return x:GetOwner():GetAddress() end, 0) == me:GetAddress() then h = x end
+        end
+        BD.PU.helper = h
+        if not h then return end
+    end
+    local a = h.CurrentTracActor   -- a removed actor stays in memory for a while
+    if dnValid(a) and not safe(function() return a.bActorIsBeingDestroyed end, false) then BD.PU.empty = 0; return end
+    if not (dnValid(w) and w:IsInViewport()) then
+        w = nil
+        for _, x in ipairs(safe(function() return FindAllOf("BP_InteractWidget_C") end, nil) or {}) do
+            if dnValid(x) and x:IsInViewport() then w = x end
+        end
+        BD.PU.widget = w
+    end
+    BD.PU.empty = w and (BD.PU.empty or 0) + 1 or 0
+    if BD.PU.empty < 2 then return end
+    BD.PU.empty = 0
+    w:RemoveFromParent()
+    BD.PU.cleared = (BD.PU.cleared or 0) + 1
+    if BD.PU.cleared <= 5 then log("BD: cleared the leftover prompt") end
+end
 BD.PU.hook = function()
-    if BD.PU.ok or not dnIsHost() then return end
     local cls = "/Game/Blueprints/BuildingSystem/Actors/Buildable_MASTER.Buildable_MASTER_C:"
-    if not dnValid(StaticFindObject(cls .. "OnServerExecuteInteract")) or not dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then return end
-    BD.PU.ok = true
-    local ok1 = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count)
+    local fn = StaticFindObject(cls .. "OnServerExecuteInteract")
+    if not dnValid(fn) or not dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then return end
+    -- the game can unload this class between worlds, and the hooks go with it
+    if BD.PU.ok == fn:GetAddress() then return end
+    BD.PU.ok = fn:GetAddress()
+    local ok1 = pcall(RegisterHook, BD_JIG .. "JigTryAddItemSomewhere", function(_, comp, item, count, _, added)
         local j = safe(function() return comp:get() end, nil)
         local o = dnValid(j) and safe(function() return j:GetOwner() end, nil)
         if not dnValid(o) or not safe(function() return o:IsLocallyControlled() end, false) then return end
-        BD.PU.last = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o }
+        BD.PU.last = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o,
+            added = safe(function() return added:get() end, true) ~= false }
     end)
     local ok2 = pcall(RegisterHook, cls .. "Pickup", function() BD.PU.picked = os.clock() end)
     -- hooks run when a function ends, so by now both of the above are done
@@ -4969,26 +5001,31 @@ BD.PU.hook = function()
 end
 BD.PU.give = function(who, l)
     if not (dnValid(who) and dnValid(l.p) and dnValid(l.da)) then return end
-    local mine
-    for _, it in ipairs(BD.PJ.contents(l.p)) do
-        if it.da:GetAddress() == l.da:GetAddress() and it.n >= l.n then mine = it end
+    local name, want, jig = bdPath(l.da):match("([%w_]+)$") or "?", l.da:GetAddress(), l.p.BP_JigMultiplayer
+    -- take it from the host first: out of the inventory, or with full pockets
+    -- off the ground at the host's feet, where the game drops it
+    local from
+    for _, it in ipairs(l.added and BD.PJ.contents(l.p) or {}) do
+        if it.da:GetAddress() == want and it.n >= l.n then
+            if pcall(function() jig:SERVER_RequestConsumeItem(jig, it.g, l.n, "") end) then from = "inventory" end
+            break
+        end
     end
-    local name = bdPath(l.da):match("([%w_]+)$") or "?"
-    if not mine then log("BD: a joiner picked up a placed " .. name .. ", but it isn't in my inventory"); return end
-    local function has()
-        local n = 0
-        for _, it in ipairs(BD.PJ.contents(who)) do if it.da:GetAddress() == l.da:GetAddress() then n = n + it.n end end
-        return n
+    if not from then
+        local me, best, bd = l.p:K2_GetActorLocation(), nil, 400 * 400
+        for _, c in ipairs(safe(function() return FindAllOf("BP_JigPickupComponent_C") end, nil) or {}) do
+            local o = dnValid(c) and safe(function() return c.ItemDataAsset:GetAddress() end, 0) == want and safe(function() return c:GetOwner() end, nil)
+            if dnValid(o) and not safe(function() return o.bActorIsBeingDestroyed end, false) then
+                local q = o:K2_GetActorLocation()
+                local d = (q.X - me.X)^2 + (q.Y - me.Y)^2
+                if d < bd then best, bd = o, d end
+            end
+        end
+        if best and pcall(function() best:K2_DestroyActor() end) then from = "feet" end
     end
-    local before = has()
-    BD.PJ.giveBack(who, { { da = l.da, n = l.n } })
-    if has() <= before then
-        log("BD: a joiner picked up a placed " .. name .. " but has no room, so the host keeps it")
-        return
-    end
-    local jig = l.p.BP_JigMultiplayer
-    local ok = pcall(function() jig:SERVER_RequestConsumeItem(jig, mine.g, l.n, "") end)
-    log(("BD: a joiner picked up a placed %s, moved it from the host to them -> %s"):format(name, tostring(ok)))
+    if not from then log("BD: a joiner picked up a placed " .. name .. ", but I can't find it on the host"); return end
+    BD.PJ.giveBack(who, { { da = l.da, n = l.n } })   -- lands at their feet if they have no room
+    log(("BD: a joiner picked up a placed %s, moved it from the host's %s to them"):format(name, from))
 end
 -- Ground pickups. A joiner's F press on an item reaches the host and the item
 -- goes into its inventory, but the item stayed on the ground for everyone:
@@ -5182,8 +5219,76 @@ BD.OWN.hook = function()
     end)
     log("OWN: item use hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(err):sub(1, 120)))
 end
+-- A trader's shop opens when the talk ends. On a joiner the host's "talk over"
+-- arrives after that and puts the mouse back in the game: the shop was open, but
+-- there was no pointer and the mouse turned the camera.
+BD.shopMouse = function()
+    local pc = dnLocalPC()
+    local inv = safe(function() return pc.Pawn.BP_JigMultiplayer.InventoryWidgetRef end, nil)
+    if dnIsHost() or not dnValid(inv) or not inv:IsInViewport() or pc.bShowMouseCursor then return end
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    local ok, e = pcall(function() lib:SetInputMode_GameAndUIEx(pc, inv, 0, false, false) end)
+    pc.bShowMouseCursor = true
+    log("NPC: the shop had no mouse pointer, put it back -> " .. tostring(ok) .. " " .. tostring(e or ""):sub(1, 120))
+end
+-- Looping montages: guns that load round by round (shotgun, bolt action, revolver,
+-- grenade launcher), sitting in a car, sitting on the floor. The game shows them
+-- to the other player with Svr_Montage, but ends them with StopAnimMontage, which
+-- only runs on the player's own PC, so the other screen loops them until the
+-- weapon is changed. When mine is over, send Svr_Montage without a montage and
+-- with a marker speed; the other PC stops the loop it is still showing.
+BD.RL = { MARK = 0.0123, n = 0 }
+BD.RL.name = function(m) return dnValid(m) and safe(function() return m:GetFName():ToString() end, "") or "" end
+BD.RL.playing = function(p) return safe(function() return p.Mesh:GetAnimInstance():GetCurrentActiveMontage() end, nil) end
+BD.RL.loops = function(n) return n:find("eload") or n:find("^Chr_Sit") end
+BD.RL.watch = function(p, id)
+    gameDelay(150, function()
+        if BD.RL.id ~= id or not dnValid(p) then return end
+        if BD.RL.loops(BD.RL.name(BD.RL.playing(p))) then return BD.RL.watch(p, id) end
+        -- the call can get lost, so say it three times
+        for _, t in ipairs({ 1, 300, 1000 }) do
+            gameDelay(t, function()
+                if BD.RL.id ~= id or not dnValid(p) then return end
+                local ok, e = pcall(function() p:Svr_Montage(nil, BD.RL.MARK, false) end)
+                if not ok and not BD.RL.err then BD.RL.err = true; log("RL: " .. tostring(e):sub(1, 160)) end
+            end)
+        end
+    end)
+end
+BD.RL.hook = function()
+    local path = "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:MC_Montage"
+    if BD.RL.ok or not dnValid(StaticFindObject(path)) then return end
+    BD.RL.ok = true
+    local ok, e = pcall(RegisterHook, path, function(ctx, montage, rate)
+        local p = safe(function() return ctx:get() end, nil)
+        if not dnValid(p) then return end
+        local mark = math.abs((tonumber(safe(function() return rate:get() end, 1)) or 1) - BD.RL.MARK) < 0.0001
+        if p:IsLocallyControlled() then
+            if mark then return end
+            BD.RL.id = (BD.RL.id or 0) + 1   -- anything newer makes the old stop pointless
+            if BD.RL.loops(BD.RL.name(safe(function() return montage:get() end, nil))) then BD.RL.watch(p, BD.RL.id) end
+        elseif mark then
+            local m = BD.RL.playing(p)
+            local n = BD.RL.name(m)
+            if not BD.RL.loops(n) then return end
+            p:StopAnimMontage(m)
+            BD.RL.n = BD.RL.n + 1
+            if BD.RL.n <= 3 then log("RL: stopped the other player's leftover " .. n) end
+        end
+    end)
+    log("RL: loop hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120)))
+end
 BD.gearTick = function()
+    pcall(BD.PU.hook)
+    pcall(BD.RL.hook)
     if dnIsHost() then return end
+    if not BD.talkOver then
+        BD.talkOver = true
+        local ok = pcall(RegisterHook, "/Script/Narrative.NarrativeComponent:ClientExitDialogue", function()
+            for _, t in ipairs({ 30, 200, 600 }) do gameDelay(t, function() pcall(BD.shopMouse) end) end
+        end)
+        log("NPC: talk-over hook -> " .. tostring(ok))
+    end
     BD.OWN.hook()
     pcall(BD.placeTick)
     if not BD.addHooked and dnValid(StaticFindObject(BD_JIG .. "JigTryAddItemSomewhere")) then
@@ -5201,6 +5306,7 @@ BD.gearTick = function()
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    pcall(BD.PU.prompt, me)
     if not BD.durHooked and dnValid(StaticFindObject(BD_JIG .. "GetDurability")) then
         BD.durHooked = true
         local ok, err = pcall(RegisterHook, BD_JIG .. "GetDurability", function(ctx, uid, dur)
@@ -6153,12 +6259,15 @@ end
 -- tells each joiner about the vehicle nearest to them (k = 99): fuel % x
 -- health % x colour x a check digit of the class.
 BD.VK = 99
+-- A removed actor stays "valid" at 0,0,0 for up to a minute. A dead body and a
+-- car that went out of range met there, and the body was put in the car.
+BD.here = function(a) return dnValid(a) and not safe(function() return a.bActorIsBeingDestroyed end, false) end
 BD.vehCars = function()
     local now = os.clock()
     if now - (BD.vh.carsAt or -10) > 2 then
         BD.vh.carsAt, BD.vh.cars = now, {}
         for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
-            if dnValid(v) and not BD.vh.ghost[v:GetAddress()] then BD.vh.cars[#BD.vh.cars + 1] = { v = v, h = bdHash(className(v)) % 9 } end
+            if BD.here(v) and not BD.vh.ghost[v:GetAddress()] then BD.vh.cars[#BD.vh.cars + 1] = { v = v, h = bdHash(className(v)) % 9 } end
         end
     end
     return BD.vh.cars
@@ -6167,7 +6276,7 @@ BD.vehNear = function(p, h, max)
     local l = safe(function() return p:K2_GetActorLocation() end, nil)
     local best, bd = nil, (max or 3000) ^ 2
     for _, c in ipairs(l and BD.vehCars() or {}) do
-        if dnValid(c.v) and (not h or c.h == h) then
+        if BD.here(c.v) and (not h or c.h == h) then
             local k = safe(function() return c.v:K2_GetActorLocation() end, nil)
             local d = k and ((k.X - l.X) ^ 2 + (k.Y - l.Y) ^ 2) or 1e18
             if d < bd then best, bd = c, d end
@@ -6238,7 +6347,7 @@ BD.vehRiders = function()
     if now - (BD.vh.plAt or -10) > 2 then BD.vh.plAt, BD.vh.pl = now, safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {} end
     BD.vh.ride = BD.vh.ride or {}
     for _, p in ipairs(BD.vh.pl) do
-        if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true) then
+        if BD.here(p) and not safe(function() return p:IsLocallyControlled() end, true) then
             local a = p:GetAddress()
             local r = BD.vh.ride[a]
             local m = safe(function() return p.ReplicatedMovement.Location end, nil)
@@ -7314,7 +7423,6 @@ BD.vehHook = function()
     log(("VH: vehicle hooks in=%s out=%s keys=%d"):format(tostring(okIn), tostring(okOut), nk))
 end
 BD.hook = function()
-    BD.PU.hook()
     if BD.hooked or BD.tries >= 30 then return end
     local cls = safe(function() return StaticFindObject("/Game/Blueprints/Components/BuildingComponent.BuildingComponent_C") end, nil)
     if not dnValid(cls) then return end
