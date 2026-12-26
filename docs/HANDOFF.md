@@ -1723,6 +1723,9 @@ the next party quest to finish crashes the host (access violation reading 0).
 `PartyMemberStates` from members whose controller still exists. To test: friend
 rejoins, `KismetSystemLibrary:CollectGarbage()`, finish a bounty. A new game
 without a rejoin never showed it.
+Confirmed 2026-12-26: the crash report from ShariDC's host (HoldShiftMike, crash at
+2026-12-26 01:21 UTC, before 0.1.21 was out) has the same call stack as the recreated
+crash, all 99 frames.
 
 **Not recreated:** bodies vanishing (12 kills
 watched, all stayed), op142's second car (8 orders; one possible cause fixed),
