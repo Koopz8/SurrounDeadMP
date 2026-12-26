@@ -3490,6 +3490,35 @@ local function groundReplicate()
     if n > 0 then log(("GROUND: %d loose item(s) now replicate (%d pickups loaded)"):format(n, seen)) end
 end
 CS.groundReplicate = groundReplicate
+-- Joiner: an item someone else held has its collision off here, and when they
+-- drop it only the host turns that back on. It lay in view, but couldn't be
+-- aimed at: no pick-up prompt (SrKWaLLa). Hidden ones are already taken.
+CS.loose = {}
+CS.looseItems = function()
+    if dnIsHost() or not worldSettled() then return end
+    for _, c in ipairs(safe(function() return FindAllOf("BP_JigPickupComponent_C") end, nil) or {}) do
+        local a = dnValid(c) and safe(function() return c:GetOwner() end, nil)
+        if dnValid(a) then
+            local k = a:GetAddress()
+            local held = dnValid(safe(function() return a:GetAttachParentActor() end, nil))
+            if held and CS.loose[k] then
+                CS.loose[k] = nil
+                local by = safe(function() return a:GetAttachParentActor() end, nil)
+                if not safe(function() return by:IsLocallyControlled() end, true) then pcall(function() a:SetActorEnableCollision(false) end) end
+            elseif not held and safe(function() return a.bHidden end, true) == false
+                   and safe(function() return a:GetActorEnableCollision() end, true) == false and CS.inPlayWorld(a) then
+                local l = safe(function() return a:K2_GetActorLocation() end, nil)
+                if l and math.abs(l.X) + math.abs(l.Y) > 10 then   -- 0,0,0: parked, not on the ground
+                    CS.loose[k] = true
+                    pcall(function() a:SetActorEnableCollision(true) end)
+                    CS.looseN = (CS.looseN or 0) + 1
+                    if CS.looseN <= 20 then log("GROUND: a dropped " .. className(a) .. " can be picked up here now") end
+                end
+            end
+        end
+    end
+end
+gameLoop(700, function() pcall(CS.looseItems) end)
 local function clothingSync()
     clothingDrain()
     CS.gt = (CS.gt or 0) + 1
