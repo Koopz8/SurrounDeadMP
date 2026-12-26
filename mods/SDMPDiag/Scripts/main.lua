@@ -6018,6 +6018,35 @@ BD.PF.placeTick = function()
     if shown > 0 then log(("PF: %d places the host explored shown on my map"):format(shown)) end
 end
 gameLoop(500, function() if worldSettled() then pcall(BD.PF.placeTick) end end)
+-- Joiner: event, infestation, air drop and quest markers put themselves on the
+-- map once, when they are made. After a respawn the new body's map lacks them.
+BD.PF.markTick = function()
+    local pc = not dnIsHost() and dnLocalPC()
+    local me = dnValid(pc) and safe(function() return pc.Pawn end, nil)
+    local mm = dnValid(me) and safe(function() return me.MinimapSystemComponent end, nil)
+    local mw = dnValid(mm) and safe(function() return mm.MapWidget end, nil)
+    if not dnValid(mw) then return end
+    local A = mw:GetAddress()
+    if BD.PF.markA ~= A then BD.PF.markA, BD.PF.markT = A, os.clock(); return end
+    if os.clock() - BD.PF.markT < 5 then return end   -- the game may still be filling it
+    local n = 0
+    for mc, wc in pairs({ BP_Marker_C = "W_WorldMarker_C", BP_QuestMarker_C = "W_QuestMarker_C" }) do
+        local on = {}
+        for _, w in ipairs(safe(function() return FindAllOf(wc) end, nil) or {}) do
+            local t = dnValid(w) and safe(function() return w["Target Actor"] end, nil)
+            local par = dnValid(w) and safe(function() return w:GetParent() end, nil)
+            if dnValid(par) and safe(function() return par:GetOuter():GetOuter():GetAddress() end, 0) == A then
+                if BD.here(t) then on[t:GetAddress()] = true
+                else pcall(function() w:RemoveFromParent() end) end   -- what it marked is gone
+            end
+        end
+        for _, a in ipairs(safe(function() return FindAllOf(mc) end, nil) or {}) do
+            if BD.here(a) and not on[a:GetAddress()] and pcall(function() a:AddMarker() end) then n = n + 1 end
+        end
+    end
+    if n > 0 and (BD.PF.markN or 0) < 40 then BD.PF.markN = (BD.PF.markN or 0) + 1; log(("PF: %d marker(s) put back on my map"):format(n)) end
+end
+gameLoop(3000, function() if worldSettled() then pcall(BD.PF.markTick) end end)
 -- Air drops. The plane and the crates come from the host, but each game lets its
 -- own copy of a crate fall and roll, so they end up metres apart. The host tells
 -- where a crate lies once it's still. One message per number: the crate (from
@@ -7798,11 +7827,13 @@ PK.progTick = function()
         log(("PERK: got my co-op level back: level %s, %.0f XP, %d skill(s) unlocked again"):format(tostring(lc.CurrentLevel), lc.CurrentXP, un))
         return
     end
-    -- A level only ever goes up. If it's lower than what was kept, the game put
-    -- its own save's level over it (seen: 13 became 1, and that was saved): put
-    -- the kept one back instead of saving the low one.
+    -- Dying costs a level: the game takes one off and sets the XP to 0, for the
+    -- host too. Any other drop is the game putting its own save's level over the
+    -- co-op one: put the kept one back instead of saving the low one.
     local lv, xp, top = tonumber(lc.CurrentLevel) or 0, tonumber(lc.CurrentXP) or 0, PK.progTop
-    if top and (lv < top.lv or (lv == top.lv and xp < top.xp - 0.5)) then
+    if top and xp < 1 and top.lv - lv <= 1 and (lv < top.lv or top.xp >= 1) then
+        log(("PERK: died: level %d -> %d, as in the game"):format(top.lv, lv))
+    elseif top and (lv < top.lv or (lv == top.lv and xp < top.xp - 0.5)) then
         PK.progBack = (PK.progBack or 0) + 1
         if PK.progBack <= 10 then log(("PERK: my level dropped from %d (%.0f XP) to %d (%.0f XP) - putting it back"):format(top.lv, top.xp, lv, xp)) end
         PK.progOn = false
