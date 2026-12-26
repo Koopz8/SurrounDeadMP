@@ -18,12 +18,12 @@ do
 end
 -- GetPlayerController searches every object in the game, and GetWorld goes
 -- through it. The mod asks dozens of times a second (~0.5 ms each, twice that
--- on a slow PC), so keep the answer for 50 ms.
+-- on a slow PC), so keep the answer for 0.2 s.
 do
     local find, pc, at = UEHelpers.GetPlayerController, nil, -1
     UEHelpers.GetPlayerController = function()
         local now = os.clock()
-        if pc and now - at < 0.05 and now >= at then
+        if pc and now - at < 0.2 and now >= at then
             local ok, v = pcall(function() return pc:IsValid() end)
             if ok and v then return pc end
         end
@@ -493,7 +493,17 @@ log("SDMPDiag: sdmp_spawn asks the server for a pawn. sdmp_funcs lists candidate
 local SPAWN_OFFSET = 250.0
 
 local function listControllers()
-    local out = {}
+    -- Asked about 50 times a second from all over the mod, at 1-2 ms a search:
+    -- a tenth of the host's time. One answer serves everybody for 0.2 s.
+    local out, now = {}, os.clock()
+    local m = LOGF.pcs
+    if m and now - m.at < 0.2 and now >= m.at then
+        for _, c in ipairs(m.l) do
+            if safe(function() return c:IsValid() end, false) then out[#out+1] = c end
+        end
+        if #out == #m.l then return out end
+        out = {}
+    end
     pcall(function()
         local pcs = FindAllOf("PlayerController")
         if not pcs then return end
@@ -501,6 +511,7 @@ local function listControllers()
             if c:IsValid() then out[#out+1] = c end
         end
     end)
+    LOGF.pcs = #out > 0 and { at = now, l = { table.unpack(out) } } or nil
     return out
 end
 
@@ -4784,9 +4795,9 @@ local DR = {
     stateFlags = { "Closed?", "IsClosed", "Closed", "IsOpen?", "Open?", "IsOpen", "DoorOpen?" },
 }
 CS.DR = DR
-local function drAll()
+local function drAll(only)
     local out = {}
-    for _, cn in ipairs(DR.classes) do
+    for _, cn in ipairs(only or DR.classes) do
         for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
             if dnValid(a) and CS.inPlayWorld(a) then out[#out + 1] = a end
         end
@@ -4825,8 +4836,11 @@ DR.makeRep = drMakeReplicated
 -- host: doors within 60 m of any joiner replicate
 local function drHostTick()
     DR.t = DR.t + 1
-    if DR.t % 8 ~= 0 then return end   -- every 2s
     if not dnCoop() then return end
+    -- three kinds of door each time, all of them every ~2 s: all at once was a
+    -- 0.1 s hitch, which made a car stutter for both players
+    local part = {}
+    for i = 1, 3 do part[i] = DR.classes[(DR.t * 3 + i) % #DR.classes + 1] end
     local remotes = {}
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
         if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true) then
@@ -4835,7 +4849,7 @@ local function drHostTick()
         end
     end
     if #remotes == 0 then return end
-    for _, a in ipairs(drAll()) do
+    for _, a in ipairs(drAll(part)) do
         if not DR.rep[a:GetAddress()] then
             local l = safe(function() return a:K2_GetActorLocation() end, nil)
             if l then
