@@ -1773,7 +1773,7 @@ game then uses `GetPlayerCharacter(0)`: the host's feet, screen or inventory.
 - **Sleeping:** host no longer sticks on the prompt, a joiner can sleep (`SL.TENT`).
 - **Dropped items** (`CS.looseItems`), **moving built things** (`BD.moveTick`),
   **bottles** (`BD.addedHere`, `BD.PU.take`), **chopped wood** (`BD.HV`).
-- **Workbench:** SrKWaLLa's failure was NOT recreated. `BD.CR.redo`: when the host
+- **Workbench:** SrKWaLLa's failure was NOT recreated here (found for 0.1.25, see the end). `BD.CR.redo`: when the host
   refuses a craft it checks the materials itself, hands over the item, logs why.
 - **Selling:** the joiner's game made its own trader on top of the host's.
   `BD.twinSweep` removes own copies of settlement actors ("TW: removed our own copy").
@@ -1868,3 +1868,25 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
 - Suite with all of this (2026-12-26): 15 of 15 on the first run, no "GH:" removals in it.
 - Released 2026-12-26 as 0.1.24-beta on Nexus (md5 4dc2d28c..., 0.1.23 archived) and in
   #surroundead-releases, on Mason's go.
+
+## 0.1.25 work: the brothers' three reports (2026-12-26)
+
+- **Player 2 can't craft at workbenches:** the map's own stations (`BP_CraftingStation_C`,
+  `BP_CookingStation_C`) have an EMPTY recipe list on the host until the host opens that one
+  station, so every craft of a joiner was refused. Benches the players build fill themselves,
+  which is why it was not found before. `BD.CR.tell` / `BD.CR.rx`: the joiner says which
+  table it has open and the host fills the bench from DT_CraftingTableTypes. Second bug: on the
+  construction bench's MODULAR tab the host still had the STANDARD list. Tested as player 2:
+  nails and rags at a map station, a wooden floor on the modular tab, lists of the rest.
+- **Host can't respawn:** host down, then the joiner killed outright, host bleeds out; when
+  the joiner respawns, the new body takes the mouse from the host's death screen, so Respawn
+  can't be clicked. `DN.deathMouse` gives it back ("RS: the host's death screen had lost the
+  mouse"). Recreated with the old code, fixed with the new, clicked Respawn for real.
+- **Car stutter, both players:** the host's game moves the car, and the mod held it up ~25 ms
+  four times a second (all of the 250 ms tick in one frame; every timer of the mod also
+  started in the same frame). Now: that tick is five parts, one per 50 ms; timers start spread
+  out; one shared 0.2 s search for players and zombies; one kind of door per 0.2 s (120 m
+  instead of 60 m, all kinds in ~5 s). A short freeze on the driver's PC does NOT let go of
+  the gas (tested to 250 ms). The 4-6 m camera jumps beside trees are the game's own camera arm.
+  Old and new back to back, twice each, joiner driving with the host inside, frames 10+ ms
+  over the median in 11 s: joiner 41 and 48 -> 13 and 15, host 39 and 46 -> 22 and 21.

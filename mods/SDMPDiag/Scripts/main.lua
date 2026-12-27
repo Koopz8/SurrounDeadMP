@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.24-beta"
+local SDMP_VERSION = "0.1.25-beta"
 
 local UEHelpers = require("UEHelpers")
 -- LoadAsset wants "/Game/X/Name.Name": with only the package it does nothing and
@@ -18,17 +18,50 @@ do
 end
 -- GetPlayerController searches every object in the game, and GetWorld goes
 -- through it. The mod asks dozens of times a second (~0.5 ms each, twice that
--- on a slow PC), so keep the answer for 0.2 s.
+-- on a slow PC), so keep the answer for 0.5 s.
 do
     local find, pc, at = UEHelpers.GetPlayerController, nil, -1
     UEHelpers.GetPlayerController = function()
         local now = os.clock()
-        if pc and now - at < 0.2 and now >= at then
+        if pc and now - at < 0.5 and now >= at then
             local ok, v = pcall(function() return pc:IsValid() end)
             if ok and v then return pc end
         end
         pc, at = find(), now
         return pc
+    end
+end
+-- The same for the lists of players and zombies, asked for up to 16 times a
+-- second at 1-3 ms each: one search serves everybody for 0.2 s. Each one is looked at again
+-- before it is handed out (still there, still the same kind of thing).
+do
+    local find, lists = FindAllOf, { BP_PlayerCharacter_C = {}, BP_MasterZombie_C = {}, BP_ZombieBoss_C = {} }
+    FindAllOf = function(name, ...)
+        local m = lists[name]
+        if not m then return find(name, ...) end
+        local now, kept = os.clock(), m.kept
+        if kept and now - m.at < 0.2 and now >= m.at then
+            local out = {}
+            for _, e in ipairs(kept) do
+                local ok, same = pcall(function() return e.p:IsValid() and e.p:GetClass():GetAddress() == e.c end)
+                if ok and same then out[#out + 1] = e.p end
+            end
+            if #out == #kept then return out end
+        end
+        local l = find(name, ...)
+        m.kept, m.at = nil, now
+        if l and #l > 0 then
+            local k = {}
+            for _, p in ipairs(l) do
+                local ok, c = pcall(function() return p:IsValid() and p:GetClass():GetAddress() end)
+                if not (ok and c) then k = nil break end   -- one is on its way out: don't keep this list
+                k[#k + 1] = { p = p, c = c }
+            end
+            m.kept = k
+        elseif name ~= "BP_PlayerCharacter_C" then
+            m.kept = {}   -- none about: that's an answer too
+        end
+        return l
     end
 end
 
@@ -86,12 +119,23 @@ local HAS_GT_TIMERS = type(LoopInGameThreadWithDelay) == "function" and type(Can
 local function gameLoop(ms, fn)   -- fn returns true to stop
     if HAS_GT_TIMERS then
         local h
-        h = LoopInGameThreadWithDelay(ms, function()
-            local ok, stop = pcall(fn)
-            if not ok then print("[SDMP] loop error: " .. tostring(stop) .. "\n") end
-            if ok and stop == true and h then CancelDelayedAction(h) end
-        end)
-        return h
+        local function start()
+            h = LoopInGameThreadWithDelay(ms, function()
+                local ok, stop = pcall(fn)
+                if not ok then print("[SDMP] loop error: " .. tostring(stop) .. "\n") end
+                if ok and stop == true and h then CancelDelayedAction(h) end
+            end)
+        end
+        -- Started together, every timer of the mod ran in the same frame, each
+        -- second again: a hitch you could see from a car. Start them spread out.
+        LOGF.loops = (LOGF.loops or 0) + 1
+        local off = ms >= 100 and (LOGF.loops * 61) % ms or 0
+        if off > 0 and type(ExecuteInGameThreadWithDelay) == "function" then
+            ExecuteInGameThreadWithDelay(off, start)
+        else
+            start()
+        end
+        return
     end
     LoopAsync(ms, function()
         ExecuteInGameThread(function() pcall(fn) end)
@@ -494,10 +538,10 @@ local SPAWN_OFFSET = 250.0
 
 local function listControllers()
     -- Asked about 50 times a second from all over the mod, at 1-2 ms a search:
-    -- a tenth of the host's time. One answer serves everybody for 0.2 s.
+    -- a tenth of the host's time. One answer serves everybody for 0.5 s.
     local out, now = {}, os.clock()
     local m = LOGF.pcs
-    if m and now - m.at < 0.2 and now >= m.at then
+    if m and now - m.at < 0.5 and now >= m.at then
         for _, c in ipairs(m.l) do
             if safe(function() return c:IsValid() end, false) then out[#out+1] = c end
         end
@@ -4328,7 +4372,8 @@ local function pressAnyKeySweep()
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
     local joiner = not dnIsHost() and (ROLE[safe(function() return me.Role end, -1)] or "") == "AutonomousProxy"
     if not joiner and PAK.t % 8 ~= 0 then return end   -- host: every 2s; joiner: every tick
-    for _, w in ipairs(safe(function() return FindAllOf("PressAnyKeyWidget_C") end, nil) or {}) do
+    -- (one search each time: this one and the main menu's further down take turns)
+    for _, w in ipairs(PAK.t % 2 == 0 and safe(function() return FindAllOf("PressAnyKeyWidget_C") end, nil) or {}) do
         if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
             local ok = pcall(function() w:RemoveFromParent() end)
             PAK.n = PAK.n + 1
@@ -4350,7 +4395,7 @@ local function pressAnyKeySweep()
         end
     end
     local gone = 0
-    for _, w in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+    for _, w in ipairs(PAK.t % 2 == 1 and safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
         if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
             if pcall(function() w:RemoveFromParent() end) then gone = gone + 1 end
         end
@@ -4438,7 +4483,7 @@ RS.oldUI = function(me)
 end
 local function joinerRespawnSweep()
     RS.t = RS.t + 0.25
-    for _, cls in ipairs({ "RespawnScreen_C", "ScreenPermadeath_C" }) do
+    for _, cls in ipairs({ RS.t % 0.5 == 0 and "RespawnScreen_C" or "ScreenPermadeath_C" }) do   -- in turns
         for _, w in ipairs(safe(function() return FindAllOf(cls) end, nil) or {}) do
             if dnValid(w) and safe(function() return w:IsInViewport() end, false) then
                 pcall(function() w:RemoveFromParent() end)
@@ -4721,41 +4766,55 @@ gameLoop(1000, function()
     if not ok then log("MOVE error: " .. tostring(err)) end
 end)
 
-gameLoop(250, function()
-    do
-        -- (spawn-function hooks retired: they found Survival_SpawnPlayer, and running
-        -- code from GI hooks during the Entry hop is a crash risk)
-        if not worldSettled() then return end
-        if not dnIsHost() then pcall(dnGhostSweep); pcall(csClientWatch); pcall(gearVisualsSweep); pcall(joinerRespawnSweep); pcall(todClientTick); pcall(CS.QP.hook); pcall(CS.QP.clientTick) end
-        if dnIsHost() then
-            pcall(clothingSync)
+-- Everything here runs four times a second, a fifth of it every 50 ms: all in
+-- one go it held the host's game up for ~25 ms each time (more on a slow PC), and
+-- a car, which moves on the host, stuttered with it for both players.
+-- (spawn-function hooks retired: they found Survival_SpawnPlayer, and running
+-- code from GI hooks during the Entry hop is a crash risk)
+gameLoop(50, function()
+    CS.slot = (CS.slot or 0) % 5 + 1
+    if not worldSettled() then return end
+    local slot, host = CS.slot, dnIsHost()
+    local DRm = CS.DR
+    if DRm and host then pcall(DRm.hostTick) end   -- one kind of door each time
+    if slot == 1 then
+        if host then pcall(clothingSync) else pcall(dnGhostSweep); pcall(csClientWatch) end
+    elseif slot == 2 then
+        if host then
             pcall(CS.QP.hostTick)
             pcall(todHostTick)
             pcall(DN.keepTick)
+        else
+            pcall(gearVisualsSweep); pcall(joinerRespawnSweep)
+        end
+    elseif slot == 3 then
+        if host then
             local ok, err = pcall(dnHostTick)
             if not ok then log("DN host error: " .. tostring(err)) end
+        else
+            pcall(todClientTick); pcall(CS.QP.hook); pcall(CS.QP.clientTick)
         end
         pcall(pressAnyKeySweep)
+    elseif slot == 4 then
         local PJm = CS.PJ
         if PJm then
             PJm.tk = (PJm.tk or 0) + 1
             if PJm.tk % 4 == 0 then
-                if dnIsHost() then pcall(PJm.hostTick) else pcall(PJm.clientTick) end
+                if host then pcall(PJm.hostTick) else pcall(PJm.clientTick) end
             end
         end
-        local DRm = CS.DR
         if DRm then
             DRm.ht = (DRm.ht or 0) + 1
             -- twice a second: a door opened before its kind was hooked never reached
             -- the host, and that used to take up to 5 s
             if DRm.ht % 2 == 1 then pcall(DRm.hook) end
-            if dnIsHost() then pcall(DRm.hostTick) end
         end
         local BDm = CS.BD
         if BDm and not BDm.hooked then
             BDm.ht = (BDm.ht or 0) + 1
             if BDm.ht % 20 == 1 then pcall(BDm.hook) end
         end
+    else
         local ok, err = pcall(dnLocalTick)
         if not ok and not DN.lErr then DN.lErr = true; log("DN local error: " .. tostring(err)) end
     end
@@ -4863,14 +4922,14 @@ local function drMakeReplicated(a)
     if DR.nrep <= 5 then log(("DR: %s now replicates (%d components)"):format(className(a), n)) end
 end
 DR.makeRep = drMakeReplicated
--- host: doors within 60 m of any joiner replicate
+-- host: doors within 120 m of any joiner replicate
 local function drHostTick()
+    DR.n = (DR.n or 0) + 1
+    if DR.n % 4 ~= 0 or not dnCoop() then return end
     DR.t = DR.t + 1
-    if not dnCoop() then return end
-    -- three kinds of door each time, all of them every ~2 s: all at once was a
-    -- 0.1 s hitch, which made a car stutter for both players
-    local part = {}
-    for i = 1, 3 do part[i] = DR.classes[(DR.t * 3 + i) % #DR.classes + 1] end
+    -- one kind of door every 0.2 s, all of them in ~5 s: all at once was a 0.1 s
+    -- hitch, which made a car stutter for both players
+    local part = { DR.classes[DR.t % #DR.classes + 1] }
     local remotes = {}
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
         if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true) then
@@ -4884,7 +4943,7 @@ local function drHostTick()
             local l = safe(function() return a:K2_GetActorLocation() end, nil)
             if l then
                 for _, r in ipairs(remotes) do
-                    if (l.X - r.X)^2 + (l.Y - r.Y)^2 < 6000 * 6000 then drMakeReplicated(a); break end
+                    if (l.X - r.X)^2 + (l.Y - r.Y)^2 < 12000 * 12000 then drMakeReplicated(a); break end
                 end
             end
         end
