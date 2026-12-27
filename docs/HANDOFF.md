@@ -1890,4 +1890,6 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   the gas (tested to 250 ms). The 4-6 m camera jumps beside trees are the game's own camera arm.
   Old and new back to back, twice each, joiner driving with the host inside, frames 10+ ms
   over the median in 11 s: joiner 41 and 48 -> 13 and 15, host 39 and 46 -> 22 and 21.
-- Suite on f1f5376 (2026-12-26): 15 of 15 on the first run. Not released yet.
+- Suite on f1f5376 (2026-12-26): 15 of 15 on the first run.
+- Released 2026-12-27 as 0.1.25-beta on Nexus (md5 e886caad..., 0.1.24 archived) and in
+  Discord #surroundead-releases.
