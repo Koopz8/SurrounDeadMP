@@ -7558,7 +7558,17 @@ BD.laRun = function()
     end
     local step = 0
     local function tryOne(r, tries)
-        if not (dnValid(r.from) and BD.laHas(r.from, r.uid)) then BD.la.fixed = BD.la.fixed + 1; return true end
+        if not (dnValid(r.from) and BD.laHas(r.from, r.uid)) then
+            BD.la.fixed = BD.la.fixed + 1
+            -- Out of the joiner's own bag: the game tells everyone but them, they
+            -- are meant to have moved it on their screen already. That move was
+            -- refused, so without this they kept a copy (ShariDC's Phantasm).
+            if dnValid(r.caller) and dnValid(r.from) and r.from:GetAddress() == r.caller:GetAddress() then
+                local ok2, e2 = pcall(function() r.caller:CLIENT_ItemRemoved(r.uid, r.from, true) end)
+                if not ok2 then log("LA: couldn't take the copy off their screen: " .. tostring(e2):sub(1, 120)) end
+            end
+            return true
+        end
         local idx = (tries == 0) and -1 or (r.idx + tries)
         BD.la.retrying = true
         local ok, err = pcall(function()
@@ -7568,18 +7578,22 @@ BD.laRun = function()
         if not ok and tries == 0 then log("LA: re-move failed: " .. tostring(err):sub(1, 150)) end
         return false
     end
-    -- one attempt per item per 0.15 s, up to 40 slots each, in order
+    -- up to 8 slots per item per 0.1 s, in order. The answer is there at once; one
+    -- try per 0.15 s took 4 s for the third gun into a crate.
     local i, tries = 1, 0
-    gameLoop(150, function()
+    gameLoop(100, function()
         local r = left[i]
         if not r then
             log(("LA: done, %d item(s) moved on retry"):format(BD.la.fixed))
             return true
         end
-        if tryOne(r, tries) or tries >= 40 then
-            if tries >= 40 then log("LA: no room for an item after 40 tries") end
-            i, tries = i + 1, 0
-        else
+        for _ = 1, 8 do
+            if tryOne(r, tries) then i, tries = i + 1, 0; return end
+            if tries >= 96 then
+                log("LA: no room for an item after 96 tries")
+                i, tries = i + 1, 0
+                return
+            end
             tries = tries + 1
         end
     end)
@@ -8974,6 +8988,39 @@ PK.progRead = function()
     f:close()
     return n > 0 and m or nil
 end
+-- The game counts CurrentPoints (all ever earned) and SkillPoints (left to
+-- spend), so left = earned - what the unlocked skills cost. "Reset Points"
+-- makes a new tree and sets left = earned.
+PK.points = function(tt, list)
+    local spent, have = 0, 0
+    for _, sk in ipairs(list) do
+        if safe(function() return tt:IsTechnologyUnlocked(sk.a) end, false) == true then
+            have = have + 1
+            spent = spent + (tonumber(safe(function() return sk.a.Cost end, 0)) or 0)
+        end
+    end
+    local left, all = tonumber(tt.SkillPoints) or 0, tonumber(tt.CurrentPoints) or 0
+    return left, all - spent, have
+end
+-- Points that are neither left nor spent are lost ones: give them back. (A
+-- player joined with their own save's points already spent and none of the
+-- skills: 0 points and nothing trained.)
+PK.fixPoints = function(tt, list)
+    local left, should = PK.points(tt, list)
+    if left >= should then
+        -- skills that turn up after we gave their points back
+        if not (PK.gave and left > should and should >= 0) then return end
+    end
+    tt.SkillPoints = math.floor(should)
+    PK.gave = true
+    for _, h in ipairs(safe(function() return FindAllOf("BP_Ingame_C") end, nil) or {}) do
+        if dnValid(h) and safe(function() return h:IsInViewport() end, false) then
+            local ui = safe(function() return h.JournalUI.Journal_SkillsUI end, nil)
+            if ui and dnValid(ui) then pcall(function() ui:Update_SkillPoints(math.floor(should)) end) end
+        end
+    end
+    log(("PERK: skill points left were %d, should be %d - put right"):format(left, should))
+end
 PK.progTick = function()
     if dnIsHost() then return end
     local pc = dnLocalPC()
@@ -8981,7 +9028,7 @@ PK.progTick = function()
     local lc = dnValid(me) and className(me) == "BP_PlayerCharacter_C" and safe(function() return pc.LevellingComponent end, nil)
     if not (lc and dnValid(lc)) then return end
     if PK.progFor ~= lc:GetAddress() then   -- a new connection: wait for this host's number
-        PK.progFor, PK.progOn, PK.progTop = lc:GetAddress(), false, nil
+        PK.progFor, PK.progOn, PK.progTop, PK.gave = lc:GetAddress(), false, nil, nil
         -- (it may have come just before this look: the next one is 20 s away)
         if not (PK.hostIdAt and os.clock() - PK.hostIdAt < 6) then PK.hostId = nil end
         return
@@ -9009,14 +9056,24 @@ PK.progTick = function()
     if not (PK.hostId and ps and fields and PK.treeOk(tt)) then return end
     -- a new tree starts with everything locked: put ours back instead of
     -- keeping that
-    local ta = tt.TechnologyTree:GetAddress()
-    if PK.progOn and PK.treeWas ~= ta then PK.progOn = false; log("PERK: the skill tree was made again, putting my skills back") end
+    local ta, list = tt.TechnologyTree:GetAddress(), PK.skills()
+    if PK.progOn and PK.treeWas ~= ta then
+        -- "Reset Points" makes a new tree too, and gives every point back.
+        -- Putting the old skills and points over that ate the points.
+        local left, should = PK.points(tt, list)
+        if left >= should then
+            log(("PERK: skill points were reset: %d to spend"):format(left))
+            if PK.progTop then PK.progTop.have = nil end
+        else
+            PK.progOn = false
+            log("PERK: the skill tree was made again, putting my skills back")
+        end
+    end
     PK.treeWas = ta
-    local list = PK.skills()
     if not PK.progOn then
         PK.progOn = true
         local m = PK.progRead()
-        if not m or not tonumber(m.CurrentLevel) then log("PERK: no co-op level kept for this host yet"); return end
+        if not m or not tonumber(m.CurrentLevel) then log("PERK: no co-op level kept for this host yet"); PK.fixPoints(tt, list); return end
         for _, k in ipairs(PK.LVF) do pcall(function() lc[k] = tonumber(m[k]) end) end
         pcall(function() lc.BufferXP = tonumber(m.CurrentXP) end)
         for _, fd in ipairs(fields) do
@@ -9032,6 +9089,7 @@ PK.progTick = function()
         for _, k in ipairs({ "SkillPoints", "CurrentPoints" }) do
             if tonumber(m[k]) then pcall(function() tt[k] = math.floor(tonumber(m[k])) end) end
         end
+        PK.fixPoints(tt, list)
         PK.progTop = { lv = tonumber(m.CurrentLevel), xp = tonumber(m.CurrentXP) or 0 }
         pcall(function() lc:LoadComponent() end)   -- shows them on the HUD
         PK.progLast = nil
@@ -9053,9 +9111,8 @@ PK.progTick = function()
     -- Skills only go away with "Reset Points", which gives the points back.
     -- Gone without that: the game put its own save's tree over ours (a player
     -- lost 16 points' worth: no skills and 0 points left, until they reset).
-    local have, pts = 0, tonumber(tt.SkillPoints) or 0
-    for _, sk in ipairs(list) do if safe(function() return tt:IsTechnologyUnlocked(sk.a) end, false) == true then have = have + 1 end end
-    if top and top.have and have < top.have and pts <= top.pts then
+    local pts, should, have = PK.points(tt, list)
+    if top and top.have and have < top.have and pts < should then
         PK.skBack = (PK.skBack or 0) + 1
         if PK.skBack <= 5 then
             log(("PERK: %d of my skills went away without a reset - putting them back"):format(top.have - have))
@@ -9063,7 +9120,8 @@ PK.progTick = function()
             return
         end
     end
-    PK.progTop = { lv = lv, xp = xp, have = have, pts = pts }
+    PK.fixPoints(tt, list)
+    PK.progTop = { lv = lv, xp = xp, have = have }
     local out = {}
     for _, k in ipairs(PK.LVF) do out[#out + 1] = k .. "=" .. tostring(lc[k]) end
     for _, fd in ipairs(fields) do out[#out + 1] = "p." .. fd.n .. "=" .. tostring(ps[fd.n]) end

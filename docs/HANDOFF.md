@@ -1893,3 +1893,21 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
 - Suite on f1f5376 (2026-12-26): 15 of 15 on the first run.
 - Released 2026-12-27 as 0.1.25-beta on Nexus (md5 e886caad..., 0.1.24 archived) and in
   Discord #surroundead-releases.
+
+## 0.1.26 work: ShariDC and HoldShiftMike on 0.1.25 (2026-12-27)
+
+- **Skill points 17 -> 0 after a reset:** the mod put the kept "0 left" back. `PK.points` /
+  `PK.fixPoints` now work out what's left from what was earned minus what is unlocked; a reset
+  is kept. Two games: joining with 0 left/17 earned, reset, lost skills, tree made again,
+  level-up. Why the skills were gone at joining isn't proven: both players' text files were
+  missing, as if the ue4ss folder was deleted while updating from 0.1.23 or older.
+- **Doubled guns, "the Phantasm won't load":** quick ctrl+clicks into a crate all ask for the
+  same spot, so only the first lands and `BD.laRun` moves the rest. The game doesn't tell the
+  one who moved an item that it left their bag, so the joiner kept a copy. That copy can't be
+  taken in hand, loaded or moved (recreated on 0.1.25). Now the host sends
+  `CLIENT_ItemRemoved` after such a move. The retry also tries 8 spots per 0.1 s, up to 96.
+  Checked with random moves (ctrl+click bursts, drags, reloads) and both sides compared.
+- **Not recreated:** the Phantasm frozen for the *host* (in a weapon case). On the host no gun
+  was ever there twice or without its compartments.
+- **Seen, not fixed:** an item a joiner stores can be missing from their open crate window until
+  they reopen it (a weapon case, once a gun). The host has it.
