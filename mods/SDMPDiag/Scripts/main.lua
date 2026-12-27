@@ -5158,6 +5158,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.SC.TAG then gameDelay(1, function() local ok, e = pcall(BD.SC.rx, who, u); if not ok then log("SC: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.LT.TAG then pcall(BD.LT.told, who, u); return end
     if u.A == BD.CR.TAG then gameDelay(50, function() local ok, e = pcall(BD.CR.redo, who); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
+    if u.A == BD.CR.TAB then gameDelay(1, function() local ok, e = pcall(BD.CR.rx, who, u); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
     if u.A == BD.ADD then gameDelay(50, function() local ok, e = pcall(BD.addRx, who, u); if not ok then log("PJ: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.MK.TAG then gameDelay(50, function() pcall(BD.MK.rx, u) end); return end
@@ -9025,15 +9026,89 @@ gameLoop(4000, function() pcall(PK.sendHostId); local ok, e = pcall(PK.progTick)
 -- CLIENT_ItemCraftedResponse), so this only logs it. "CR:" lines.
 -- A joiner's craft at a workbench was sometimes refused by the host although the
 -- materials were there (SrKWaLLa: nails; the item shows up and is gone again).
--- Not seen here. When the joiner is told no, the host looks for itself: count
--- the materials, take them, hand over the item. Also says why if it can't.
-BD.CR = { TAG = 0x53444352, last = {} }
+-- When the joiner is told no, the host looks for itself: count the materials,
+-- take them, hand over the item. Also says why if it can't.
+-- Why it was refused: a bench's recipe list is empty until someone opens it, and
+-- only on the machine that opened it. Unless the host had used that very bench,
+-- the host had no recipes there. So the joiner says which bench they have open
+-- and which table of recipes it shows, and the host fills in its own.
+BD.CR = { TAG = 0x53444352, TAB = 0x53444354, last = {}, tab = {}, L = "ItemsToCraft_4_BD8109364B29C67733A91FB124A74183",
+    CLS = { "BP_CraftingStation_C", "BP_CookingStation_C", "Buildable_CraftingWorkbench_C",
+        "Buildable_WeaponsEquipmentWorkbench_C", "Buildable_ConstructionBench_C", "Buildable_Campfire_C" } }
+-- the game's own recipe tables, in the same order on every machine
+BD.CR.tables = function()
+    local dt = StaticFindObject("/Game/Inventory/Crafting/DT_CraftingTableTypes.DT_CraftingTableTypes")
+    if not dnValid(dt) then return {} end
+    local out = {}
+    for _, n in pairs(dt:GetRowNames()) do
+        n = type(n) == "string" and n or n:ToString()
+        out[#out + 1] = { name = n, list = safe(function() return dt:FindRow(n)[BD.CR.L] end, nil) }
+    end
+    return out
+end
+BD.CR.item = function(list, i)
+    local da = safe(function() return BD.CR.id(list[i]["ItemToCraft_4_D2CE3CA74FD5DD913A8E86BB23414908"]) end, nil)
+    return dnValid(da) and da:GetAddress() or 0
+end
+-- joiner: this bench is open here, tell the host what it shows
+BD.CR.tell = function(comp)
+    if dnIsHost() or not dnValid(comp) then return end
+    local list = safe(function() return comp.ItemsToCraft end, nil)
+    local n = safe(function() return #list end, 0)
+    local own = safe(function() return comp:GetOwner() end, nil)
+    if n == 0 or not dnValid(own) or className(own) == "BP_PlayerCharacter_C" then return end
+    local row
+    for i, t in ipairs(BD.CR.tables()) do
+        if safe(function() return #t.list end, 0) == n and BD.CR.item(t.list, 1) == BD.CR.item(list, 1) and BD.CR.item(t.list, n) == BD.CR.item(list, n) then row = i end
+    end
+    if not row then log("CR: " .. className(own) .. " shows recipes I don't know (" .. n .. ")"); return end
+    local s = comp:GetAddress() .. ":" .. row
+    if BD.CR.told == s and os.clock() - BD.CR.toldAt < 5 then return end
+    BD.CR.told, BD.CR.toldAt = s, os.clock()
+    local me, l = safe(function() return dnLocalPC().Pawn end, nil), own:K2_GetActorLocation()
+    if not dnValid(me) then return end
+    bdForward(me, me.BP_JigMultiplayer, { A = BD.CR.TAB, B = math.floor(l.X + 0.5), C = math.floor(l.Y + 0.5), D = row })
+end
+-- a click in a bench's window. A construction bench has two tables of recipes and
+-- shows one at a time, on each machine for itself: the host made a joiner's modular
+-- pieces from the standard table. The joiner says which one; the host puts its own
+-- back when it clicks (CurrentCraftingTable counts the tables from 0).
+BD.CR.click = function(ui)
+    local c = safe(function() return ui.MPComponent end, nil)
+    if not dnValid(c) then return end
+    if not dnIsHost() then BD.CR.tell(c); return end
+    local cur = safe(function() return c:GetOwner().CurrentCraftingTable end, nil)
+    if type(cur) ~= "number" or not dnCoop() then return end
+    local t = BD.CR.tables()[cur + 1]
+    if t and t.list and #t.list > 0 and #t.list ~= #c.ItemsToCraft then c.ItemsToCraft = t.list; log("CR: put my own " .. t.name .. " recipes back") end
+end
+-- host: fill in the bench the joiner has open
+BD.CR.rx = function(who, u)
+    local t = BD.CR.tables()[u.D]
+    if not t or not t.list then return end
+    local best, bd = nil, 100 * 100
+    for _, cn in ipairs(BD.CR.CLS) do
+        for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            local l = dnValid(a) and safe(function() return a:K2_GetActorLocation() end, nil)
+            local d = l and (l.X - u.B)^2 + (l.Y - u.C)^2
+            if d and d < bd and dnValid(safe(function() return a.BP_JigMultiplayer end, nil)) then best, bd = a, d end
+        end
+    end
+    if not best then log(("CR: a joiner opened a bench at %d,%d that I can't find"):format(u.B, u.C)); return end
+    local comp = best.BP_JigMultiplayer
+    BD.CR.tab[who:GetAddress()] = { comp = comp:GetAddress(), list = t.list }
+    local n = #comp.ItemsToCraft
+    if n == #t.list and BD.CR.item(comp.ItemsToCraft, 1) == BD.CR.item(t.list, 1) then return end
+    local ok, e = pcall(function() comp.ItemsToCraft = t.list end)
+    log(("CR: a joiner opened %s, gave it the %s recipes (%d -> %d) -> %s %s"):format(className(best), t.name, n, #comp.ItemsToCraft, tostring(ok), ok and "" or tostring(e):sub(1, 120)))
+end
 BD.CR.id = function(e) return safe(function() return e["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"] end, nil) end
 BD.CR.n = function(e) return math.max(1, tonumber(safe(function() return e["Count_8_DD79AF2A46126A338C8DCCB4616D91CD"] end, 1)) or 1) end
 BD.CR.redo = function(who)
     local r = BD.CR.last[who:GetAddress()]
     if not r or not r.idx or os.clock() - r.at > 10 or not dnValid(r.comp) then log("CR: a joiner's craft was refused, and I don't know which"); return end
-    local rec = r.comp.ItemsToCraft[r.idx + 1]
+    local tab = BD.CR.tab[who:GetAddress()]
+    local rec = (tab and tab.comp == r.comp:GetAddress() and tab.list or r.comp.ItemsToCraft)[r.idx + 1]
     local out = rec["ItemToCraft_4_D2CE3CA74FD5DD913A8E86BB23414908"]
     local need = rec["ItemsNeeded_8_03B3B6B348EE04631090FFB588341C30"]
     local da = BD.CR.id(out)
@@ -9080,7 +9155,27 @@ BD.crHook = function()
             if dnValid(me) then bdForward(me, me.BP_JigMultiplayer, { A = BD.CR.TAG, B = 0, C = 0, D = 0 }) end
         end
     end)
-    log(("CR: crafting trace hooks %s/%s"):format(tostring(ok1), tostring(ok2)))
+    -- on opening a bench
+    local ok3 = pcall(RegisterHook, J .. "SetupInventoryWidget", function(ctx)
+        local c = ctx:get()
+        if safe(function() return c:IsCraftingStation() end, false) ~= true then return end
+        if not BD.CR.uiHook then
+            local U = "/Game/Inventory/Widgets/Crafting/W_ConstructionWorkbenchUI.W_ConstructionWorkbenchUI_C"
+            if dnValid(StaticFindObject(U)) then
+                BD.CR.uiHook = true
+                for _, f in ipairs({ "EventOnMouseButtonDown", "OnStandardMouseButtonDown", "OnModularMouseButtonDown" }) do
+                    local ok = pcall(RegisterHook, U .. ":" .. f, function(w)
+                        local ui = w:get()
+                        gameDelay(1, function() local ok2, e = pcall(BD.CR.click, ui); if not ok2 then log("CR: " .. tostring(e):sub(1, 200)) end end)
+                    end)
+                    if not ok then log("CR: no hook on " .. f) end
+                end
+            end
+        end
+        if dnIsHost() then return end
+        gameDelay(150, function() local ok, e = pcall(BD.CR.tell, c); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end)
+    end)
+    log(("CR: crafting trace hooks %s/%s/%s"):format(tostring(ok1), tostring(ok2), tostring(ok3)))
 end
 
 -- A joiner's game spawns its own vehicles too (they come up as ours - local
@@ -9971,10 +10066,28 @@ DN.keepJoiners = function(save)
         end
     end
 end
+-- A new player body takes the mouse for the game, on the host's machine too
+-- (player 0). A joiner who came back while the host was on the death screen left
+-- the host without a mouse there: no Respawn button could be clicked. Give it back.
+DN.deathMouse = function(pc)
+    if safe(function() return pc.bShowMouseCursor end, true) ~= false then return end
+    for _, cn in ipairs({ "RespawnScreen_C", "ScreenPermadeath_C" }) do
+        for _, w in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            if dnValid(w) and safe(function() return w:IsInViewport() and w:IsVisible() end, false) then
+                local ok = pcall(function() StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameAndUIEx(pc, w, 0, false, false) end)
+                pc.bShowMouseCursor = true
+                log("RS: the host's death screen had lost the mouse, gave it back -> " .. tostring(ok))
+                return
+            end
+        end
+    end
+end
 DN.keepTick = function()
-    if not dnCoop() then return end
+    if not dnIsHost() then return end
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
+    if pc and (not dnValid(me) or safe(function() return me["PlayerDead?"] end, false) == true) then pcall(DN.deathMouse, pc) end
+    if not dnCoop() then return end
     if pc and (not dnValid(me) or safe(function() return me["PlayerDead?"] end, false) == true) then
         DN.keepN = (DN.keepN or 0) + 1
         DN.keepJoiners(DN.keepN % 60 == 1)   -- places 4 times a second, saves every 15 s
