@@ -1911,3 +1911,8 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   was ever there twice or without its compartments.
 - **Seen, not fixed:** an item a joiner stores can be missing from their open crate window until
   they reopen it (a weapon case, once a gun). The host has it.
+- Suite on 3f1247c and the 27 Dec game update (build 27708476): 14 of 15. `vehicle` failed once
+  ("a joiner got into a vehicle I can't find": the joiner's game most likely hadn't been sent the
+  host's car yet, the paint line is missing, so the script used its own hidden copy) and passed on
+  a rerun.
+- 0.1.26-beta built 2026-12-27 (zip md5 bc985310...). NOT released, waits for Mason's go.
