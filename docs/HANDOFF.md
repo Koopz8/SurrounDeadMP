@@ -1915,4 +1915,4 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   ("a joiner got into a vehicle I can't find": the joiner's game most likely hadn't been sent the
   host's car yet, the paint line is missing, so the script used its own hidden copy) and passed on
   a rerun.
-- 0.1.26-beta built 2026-12-27 (zip md5 bc985310...). NOT released, waits for Mason's go.
+- 0.1.26-beta released 2026-12-27 on Nexus and Discord (zip md5 bc9853102ae3086f72a2847ed383b652).
