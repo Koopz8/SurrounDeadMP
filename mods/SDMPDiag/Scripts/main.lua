@@ -5216,6 +5216,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.RP.TAG then gameDelay(1, function() local ok, e = pcall(BD.RP.rx, who, u); if not ok then log("RP: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SC.TAG then gameDelay(1, function() local ok, e = pcall(BD.SC.rx, who, u); if not ok then log("SC: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.LT.TAG then pcall(BD.LT.told, who, u); return end
+    if u.A == BD.IW.TAG then gameDelay(1, function() local ok, e = pcall(BD.IW.rx, who, u); if not ok then log("IW: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.CR.TAG then gameDelay(50, function() local ok, e = pcall(BD.CR.redo, who); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.CR.TAB then gameDelay(1, function() local ok, e = pcall(BD.CR.rx, who, u); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SLEEP then gameDelay(50, function() pcall(BD.sleepRx, who, u) end); return end
@@ -6151,7 +6152,7 @@ end
 BD.gearTick = function()
     pcall(BD.PU.hook)
     pcall(BD.HV.hook)
-    pcall(BD.vehTopHook); pcall(BD.NV.hook); pcall(BD.ON.hook); pcall(BD.LZ.hook); pcall(BD.LAB.hook)
+    pcall(BD.vehTopHook); pcall(BD.NV.hook); pcall(BD.ON.hook); pcall(BD.LZ.hook); pcall(BD.LAB.hook); pcall(BD.IW.hook)
     pcall(BD.RL.hook)
     if dnIsHost() then pcall(BD.MK.tick); return end
     if not BD.talkOver then
@@ -7627,6 +7628,109 @@ BD.laRun = function()
             tries = tries + 1
         end
     end)
+end
+-- An item that lands in the open window. When its spot is still taken on the
+-- joiner's screen (two answers crossing on the way) the game drops it without a
+-- word: the host has it, the window doesn't show it until it is opened again.
+-- So look a moment later, and have the host send that one item once more.
+-- (Never ask for the whole crate again with SERVER_RequestData: filling a window
+-- deletes every item it can't place. And no lists of structs from Lua, that
+-- crashes the game: what is inside the item goes one by one.)
+BD.IW = { TAG = 0x53444957, n = 0, tx = 0, asked = {},
+    IT = "ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B", ID = "UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68",
+    MO = "ContainerMotherID_38_33D59C5047C31FF0367835AAF5ABE05D" }
+BD.IW.has = function(jig, fn, g)
+    local o = {}
+    pcall(function() jig[fn](jig, g, o) end)
+    for _, v in pairs(o) do if dnValid(v) then return true end end
+    return false
+end
+BD.IW.check = function(jig, id, box)
+    local me = safe(function() return dnLocalPC().Pawn end, nil)
+    local mine = dnValid(me) and safe(function() return me.BP_JigMultiplayer end, nil)
+    if not dnValid(mine) or not dnValid(jig) then return end
+    -- window closed, or the item is in it. A copy still in the bag doesn't count:
+    -- that one is dead, the item itself is in the crate
+    if not BD.IW.has(jig, "MainDeepSearchContainer", box) or BD.IW.has(jig, "DeepSearchForItem", id) then return end
+    -- the answer comes through the hook below as well: at most 4 times per item in 30 s
+    local k, now = id.A .. "," .. id.B .. "," .. id.C, os.clock()
+    local a = BD.IW.asked[k]
+    if not a or now - a.t > 30 then
+        for q, v in pairs(BD.IW.asked) do if now - v.t > 30 then BD.IW.asked[q] = nil end end
+        a = { t = now, n = 0 }
+        BD.IW.asked[k] = a
+    end
+    if a.n >= 4 or now - (a.last or -9) < 0.4 then return end
+    a.n, a.last = a.n + 1, now
+    local ok = bdForward(me, mine, { A = BD.IW.TAG, B = id.A, C = id.B, D = id.C })
+    BD.IW.n = BD.IW.n + 1
+    if BD.IW.n <= 20 then log(("IW: an item didn't show up in the open window, asked for it again (%d) -> %s"):format(a.n, tostring(ok))) end
+    gameDelay(1200, function() pcall(BD.IW.check, jig, id, box) end)
+end
+BD.IW.hook = function()
+    if BD.IW.hk or dnIsHost() or not dnValid(StaticFindObject(BD_JIG .. "MC_AddNewItem")) then return end
+    BD.IW.hk = true
+    local function look(jig, info)
+        if dnIsHost() or not dnValid(jig) or safe(function() return #jig.LocalJSIContainers end, 0) == 0 or BD.isShop(jig) then return end
+        local it = info:get()
+        local id, box = bdGuid(it[BD.IW.ID]), bdGuid(it[BD.IW.MO])
+        gameDelay(500, function() pcall(BD.IW.check, jig, id, box) end)
+    end
+    local a = pcall(RegisterHook, BD_JIG .. "MC_AddNewItem", function(ctx, info) pcall(function() look(ctx:get(), info) end) end)
+    local b = pcall(RegisterHook, BD_JIG .. "CLIENT_AddNewItem", function(_, info, _, comp) pcall(function() look(comp:get(), info) end) end)
+    log(("IW: window hooks %s/%s"):format(tostring(a), tostring(b)))
+end
+-- host: send it again, then what is inside it
+BD.IW.rx = function(who, u)
+    local pj, l = who.BP_JigMultiplayer, who:K2_GetActorLocation()
+    if not BD.IW.IN then
+        pj:GetClass():ForEachProperty(function(q)
+            if q:GetFName():ToString() == "MainJigContainers" then
+                q:GetInner():GetStruct():ForEachProperty(function(f)
+                    local k = f:GetFName():ToString()
+                    if k:find("^InContainerUID") then BD.IW.IN = k end
+                end)
+            end
+        end)
+    end
+    local jigs = { pj }
+    for _, cn in ipairs({ "BP_JigMultiplayer_C", "BP_JigComponent_C" }) do
+        for _, j in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            local o = dnValid(j) and safe(function() return j:GetOwner() end, nil)
+            local q = dnValid(o) and className(o) ~= "BP_PlayerCharacter_C" and safe(function() return o:K2_GetActorLocation() end, nil)
+            if q and (q.X - l.X)^2 + (q.Y - l.Y)^2 + (q.Z - l.Z)^2 < 800 * 800 and not BD.isShop(j) then jigs[#jigs + 1] = j end
+        end
+    end
+    local function same(a, b) return a.A == b.A and a.B == b.B and a.C == b.C end
+    local sent = 0
+    local function send(j, it, depth)
+        local id = bdGuid(it[BD.IW.ID])
+        pj:CLIENT_AddNewItem(it, {}, j, id)
+        sent = sent + 1
+        local mc = j.MainJigContainers
+        for i = 1, (depth < 5 and BD.IW.IN) and #mc or 0 do
+            if same(bdGuid(mc[i][BD.IW.IN]), id) then
+                local its = mc[i][BD.IW.IT]
+                for k = 1, #its do send(j, its[k], depth + 1) end
+            end
+        end
+    end
+    local want = { A = u.B, B = u.C, C = u.D }
+    for _, j in ipairs(jigs) do
+        local mc = j.MainJigContainers
+        for i = 1, #mc do
+            local its = mc[i][BD.IW.IT]
+            for k = 1, #its do
+                if same(bdGuid(its[k][BD.IW.ID]), want) then
+                    if j:GetAddress() ~= pj:GetAddress() then pj:CLIENT_ItemRemoved(bdGuid(its[k][BD.IW.ID]), pj, true) end
+                    send(j, its[k], 0)
+                    BD.IW.tx = BD.IW.tx + 1
+                    if BD.IW.tx <= 20 then log(("IW: sent a joiner an item their window missed (%d with what's inside)"):format(sent)) end
+                    return
+                end
+            end
+        end
+    end
 end
 -- Vehicles for joiners. Getting in is all single-player code: the vehicle
 -- attaches GetPlayerCharacter(0) to itself and the driving component feeds

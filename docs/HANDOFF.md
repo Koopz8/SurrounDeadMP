@@ -1946,3 +1946,15 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   afternoon; the old version was as slow in the same hour (two other test processes used ~40% of
   the CPU). The test now waits for the joiner and the well; passed twice.
 - 0.1.27-beta released 2026-12-27 on Nexus and Discord (zip md5 9e62a14b6a012f8893f29935744c49e6, 0.1.26 archived).
+
+## 0.1.28 work (2026-12-27, not released)
+
+- **Stored item missing from the joiner's open crate:** `HandleAddNewItem` drops an item without a
+  word when its spot is still taken on the joiner's screen (two answers crossing). The host has it,
+  and a dead copy can stay in the joiner's bag. `BD.IW`: the joiner looks 0.5 s after an item is
+  announced, asks for it, and the host sends that one item again, then what is inside it, and takes
+  the dead copy off. At most 4 times per item in 30 s. Recreated by holding the spot on screen for
+  1 s: missing without the fix, there with it (guns with magazines; no doubles; can be taken back).
+- **Don't:** `SERVER_RequestData` on an open window (filling a window *deletes* items it can't
+  place), or pass a list of structs from Lua to a game function (crashed the host).
+- Suite (2026-12-27, 9:23 PM): 15 of 15.
