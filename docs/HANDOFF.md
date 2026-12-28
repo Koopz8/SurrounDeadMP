@@ -1988,3 +1988,5 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
 - Suite with all of this (2026-12-28, 11:56): 14 of 15. `loot` failed: its check ran 2 s after the search,
   the request always arrives after 3 s (same in all older runs, same false FAIL twice on 25 Dec).
   Passed 3 of 3 right after on the same code. The check should wait for the request instead.
+- 0.1.28-beta released 2026-12-28 on Nexus and Discord (zip md5 c9538e27b872125e424aeb2bcb15eb6a, 0.1.27 archived).
+  The Radmin VPN tip was added to the Nexus page (Playing section) at the same time.
