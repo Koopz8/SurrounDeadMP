@@ -1958,3 +1958,33 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
 - **Don't:** `SERVER_RequestData` on an open window (filling a window *deletes* items it can't
   place), or pass a list of structs from Lua to a game function (crashed the host).
 - Suite (2026-12-27, 9:23 PM): 15 of 15.
+- **Joiner kicked again and again (Alpha47400, 0.1.27, over Hamachi):** the joiner's log shows
+  join, drop 11-14 s later, rejoin, over and over. The player calls `Grass()` every frame, a
+  reliable server call (60-100 a second). When the host doesn't answer for a few seconds they fill
+  the joiner's queue and the game closes the connection: a host frozen for 6 s was enough, though
+  `ConnectionTimeout` is 60. `BD.GR` clears the net flags of `Grass` on a joiner, so it runs on
+  their own PC (it only sets the grass' `PlayerLocation`) and sends nothing; a host gets the flags
+  back. With it: host frozen 12 s after the join, at the moment the body appears, and after a
+  rejoin: stays connected (20 and 40 s too, tested with the call made unreliable).
+  Alpha47400 swapped Hamachi for Radmin VPN and it works fine now (2026-12-28), so the silence was
+  most likely the Hamachi connection (not proven, no host log). The T-pose never showed up here.
+- Counting server calls from a joiner only works on the host (`research/stage/tools/rpcsh.lua`).
+- **Keep inventory for joiners** (Alpha47400): with `Difficulty.KeepInventory` on, no loot bag
+  appears and the mod gave a respawned joiner the starting clothes. `PJ.keepFrom` saves the dead
+  body's items to their slot and the new body loads them (items only). The game keeps a dead
+  joiner's things on player 0's controller: `PJ.hostKeep` puts the host's own back if both are dead.
+  Tested on, off, and both dead. With it off, the joiner saw the bag near the host and 2 km away.
+- **Built sleeping bags and beds** (op142): like tents, Sleep ran on the host and opened the screen
+  there, none for the joiner. `SL.bedHook` uses the tent code. "Set Spawn Point" moved the host's
+  spawn point too: `SL.spawnRan` puts it back and keeps the joiner's for the session (`SL.spawns`,
+  used on their respawn). Not saved between sessions. op142's crash on sleeping was NOT recreated.
+- **Buying cars** (`BD.VB`): the vehicle trader's button checks money and spawns the car in the
+  buyer's game, so a joiner always got "Not enough money". The host does the sale now.
+  `CLIENT_UpdateCount(jig, uid, n, emptyGuid)` updates one stack on a joiner's screen.
+- **op142's vanishing vehicles with loot: NOT recreated.** Checked: far cars land when dropped (the
+  host keeps the ground loaded), joiner leaves and returns after the car moved, save and restart
+  with loot. `BD.VW` (host, every 5 s) logs "VW: <car> is gone / jumped" with place, items and
+  distance to the nearest player: look for it in the next log.
+- Suite with all of this (2026-12-28, 11:56): 14 of 15. `loot` failed: its check ran 2 s after the search,
+  the request always arrives after 3 s (same in all older runs, same false FAIL twice on 25 Dec).
+  Passed 3 of 3 right after on the same code. The check should wait for the request instead.

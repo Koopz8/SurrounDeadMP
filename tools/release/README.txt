@@ -1,4 +1,4 @@
-SurrounDead Co-op  -  v0.1.27-beta
+SurrounDead Co-op  -  v0.1.28-beta
 ===================================
 
 Two-player co-op for SurrounDead. One player hosts their save, a friend
@@ -47,6 +47,8 @@ Joiner, somewhere else:
   - With a virtual LAN try F8 first, it may find the host by itself. If not,
     the host sees their IP on screen when they get in game and sends it to
     you: copy it (just the IP) and press F8 in the main menu.
+  - Thrown out again and again on Hamachi? Try Radmin VPN. That fixed it for
+    one pair of players.
   - With a forwarded port the host sends you their public IP instead. The one
     on their screen only works on their own network.
   - An IP that worked is remembered, so next time just press F8.

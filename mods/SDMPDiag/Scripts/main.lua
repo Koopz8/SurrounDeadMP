@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.27-beta"
+local SDMP_VERSION = "0.1.28-beta"
 
 local UEHelpers = require("UEHelpers")
 -- LoadAsset wants "/Game/X/Name.Name": with only the package it does nothing and
@@ -5227,6 +5227,7 @@ BD.receive = function(jig, payload)
         if not ok then log("PK: " .. tostring(err):sub(1, 150)) end
         return
     end
+    if u.A == BD.VB.TAG then gameDelay(1, function() local ok, e = pcall(BD.VB.rx, who, u); if not ok then log("VB: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.VEH_GAS or u.A == BD.VEH_FIX then gameDelay(1, function() local ok, e = pcall(BD.vehTopUp, u); if not ok then log("VH: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.NV.TAG then gameDelay(1, function() local ok, e = pcall(BD.NV.rx, who, u); if not ok then log("NV: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.LAB.TAG then gameDelay(1, function() local ok, e = pcall(BD.LAB.fromJoiner, u); if not ok then log("LAB: " .. tostring(e):sub(1, 150)) end end); return end
@@ -6152,7 +6153,7 @@ end
 BD.gearTick = function()
     pcall(BD.PU.hook)
     pcall(BD.HV.hook)
-    pcall(BD.vehTopHook); pcall(BD.NV.hook); pcall(BD.ON.hook); pcall(BD.LZ.hook); pcall(BD.LAB.hook); pcall(BD.IW.hook)
+    pcall(BD.vehTopHook); pcall(BD.NV.hook); pcall(BD.ON.hook); pcall(BD.LZ.hook); pcall(BD.LAB.hook); pcall(BD.IW.hook); pcall(BD.GR.tick)
     pcall(BD.RL.hook)
     if dnIsHost() then pcall(BD.MK.tick); return end
     if not BD.talkOver then
@@ -7629,6 +7630,23 @@ BD.laRun = function()
         end
     end)
 end
+-- The grass that bends around your feet: every frame the player calls Grass(), a
+-- reliable server call (100 a second at 100 fps). When the host doesn't answer for
+-- a few seconds (its game hangs, the connection hiccups) those fill the joiner's
+-- queue and the game closes the connection, long before its own 60 s limit. All
+-- the call does is tell the grass where the player stands, and on the host that
+-- even moved the host's own spot. So on a joiner it is a plain local call: nothing
+-- sent, and their own grass bends. A host gets the game's flags back.
+BD.GR = { NET = 0x40 | 0x80 | 0x200000 }   -- Net, NetReliable, NetServer
+BD.GR.tick = function()
+    local f = StaticFindObject("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:Grass")
+    if not dnValid(f) then return end
+    local now = f:GetFunctionFlags()
+    local want = dnIsHost() and (now | BD.GR.NET) or (now & ~BD.GR.NET)
+    if now == want then return end
+    f:SetFunctionFlags(want)
+    log(("GR: grass call %X -> %X"):format(now, f:GetFunctionFlags()))
+end
 -- An item that lands in the open window. When its spot is still taken on the
 -- joiner's screen (two answers crossing on the way) the game drops it without a
 -- word: the host has it, the window doesn't show it until it is opened again.
@@ -7861,7 +7879,7 @@ BD.vehRx = function(who, u)
     local seat = BD.vh.seat[key]
     if u.A == BD.VEH_IN then
         local v = BD.vehFind(u)
-        if not v then log("VH: a joiner got into a vehicle I can't find"); return end
+        if not v then log(("VH: a joiner got into a vehicle I can't find (at %.0f,%.0f, type %d)"):format(u.C, u.D, u.B)); return end
         BD.vh.n = (BD.vh.n or 0) + 1
         BD.vh.seat[key] = { v = v, who = who, n = BD.vh.n }
         pcall(function() who.CharacterMovement:DisableMovement() end)
@@ -8997,13 +9015,44 @@ SL.tentFor = function(who)
         pc.bShowMouseCursor = true
     end
     local ok = pcall(function() who:Client_UpdateOxygenUI(PK.OXY - ((WS.K0 + 5) * 1000000 + 2)) end)
-    log(("SL: a joiner uses a tent, closed %d sleep screen(s) here and opened theirs -> %s"):format(#extra, tostring(ok)))
+    log(("SL: a joiner wants to sleep, closed %d sleep screen(s) here and opened theirs -> %s"):format(#extra, tostring(ok)))
+end
+-- "Set Spawn Point" runs on the host too, and always for the host's controller:
+-- a joiner picking it moved the host's spawn point. Keep the host's, give it
+-- back, and remember the joiner's own for this session (used when they respawn).
+SL.spawns = {}
+SL.readSpawn = function()
+    local pc = dnLocalPC()
+    if not dnValid(pc) then return nil end
+    return safe(function()
+        local t = pc.RespawnLoc
+        local l, r = t.Translation, t.Rotation
+        return { on = pc.RespawnPointEnabled, X = l.X, Y = l.Y, Z = l.Z, rx = r.X, ry = r.Y, rz = r.Z, rw = r.W }
+    end, nil)
+end
+SL.spawnRan = function(who)
+    local new, old = SL.readSpawn(), SL.hostSpawn
+    if not new or not old then return end
+    if new.on == old.on and new.X == old.X and new.Y == old.Y and new.Z == old.Z then return end
+    local pc = dnLocalPC()
+    local ok, e = pcall(function()
+        local t = pc.RespawnLoc
+        local l, r = t.Translation, t.Rotation
+        l.X, l.Y, l.Z = old.X, old.Y, old.Z
+        r.X, r.Y, r.Z, r.W = old.rx, old.ry, old.rz, old.rw
+        pc.RespawnPointEnabled = old.on
+    end)
+    local c = safe(function() return who.Controller end, nil)
+    if dnValid(c) then SL.spawns[c:GetAddress()] = { X = new.X, Y = new.Y, Z = new.Z } end
+    log(("SL: a joiner set their spawn point at %.0f,%.0f,%.0f, the host's is put back -> %s"):format(new.X, new.Y, new.Z, tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120))))
+    if dnValid(c) then pcall(function() c:ClientMessage("|Your spawn point is set", FName(BD.NT.TYPE), 0.0) end) end
 end
 SL.tentRan = function(by)
     if not dnIsHost() then return end
     local who = safe(function() return by:get() end, nil)
     if not dnValid(who) then return end
     local mine = safe(function() return who:IsLocallyControlled() end, true)
+    if mine then SL.hostSpawn = SL.readSpawn() else SL.spawnRan(who) end
     for _, ms in ipairs({ 60, 300, 800 }) do
         gameDelay(ms, function() if mine then pcall(SL.lay) else pcall(SL.tentFor, who) end end)
     end
@@ -9032,6 +9081,21 @@ SL.tentHook = function()
     if ok then SL.tentFn = f:GetAddress() end
     if ok or not SL.tentErr then log("SL: tent hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 160))) end
     SL.tentErr = not ok
+end
+-- Built sleeping bags and beds: the same as tents (op142). The host got every
+-- sleep screen a joiner opened, the joiner none.
+SL.BEDS = { "/Game/Blueprints/BuildingSystem/Actors/Furniture/Buildable_SleepingBag.Buildable_SleepingBag_C:OnServerExecuteInteract",
+            "/Game/Blueprints/BuildingSystem/Actors/Furniture/Buildable_Bed.Buildable_Bed_C:OnServerExecuteInteract" }
+SL.bedFn = {}
+SL.bedHook = function()
+    if dnIsHost() then SL.hostSpawn = SL.readSpawn() end
+    for _, c in ipairs(SL.BEDS) do
+        local f = StaticFindObject(c)
+        if dnValid(f) and SL.bedFn[c] ~= f:GetAddress() then
+            local ok = pcall(RegisterHook, c, function(_, _, by) pcall(SL.tentRan, by) end)
+            if ok then SL.bedFn[c] = f:GetAddress(); log("SL: hooked " .. c:match("([%w_]+):")) end
+        end
+    end
 end
 -- Jukebox and radios: the same, but the joiner's own window opens too. The host
 -- got one as well and couldn't move until they closed it (HoldShiftMike). One
@@ -9076,7 +9140,7 @@ SL.radioHook = function()
     end
 end
 SL.hook = function()
-    if worldSettled() then pcall(SL.tentHook); pcall(SL.radioHook) end
+    if worldSettled() then pcall(SL.tentHook); pcall(SL.bedHook); pcall(SL.radioHook) end
     if SL.hooked or not worldSettled() then return end
     if not dnValid(StaticFindObject(SL.UI)) then pcall(LoadAsset, SL.UI:match("^(.-)%.")) end
     if not dnValid(StaticFindObject(SL.UI)) then return end
@@ -9819,8 +9883,124 @@ end
 -- authority - not the host's). Those never sync with anything: getting into
 -- one drives a car only we can see, and the host's real car sits in the same
 -- spot. Hide them and switch their collision off so only the host's show.
+-- The vehicle trader's buttons check the money and spawn the car in the buyer's own
+-- game. A joiner's own game doesn't know what they carry, so it always said "Not
+-- enough money" (and a car made there would be theirs alone). The host does the sale.
+BD.VB = { TAG = 0x53445642, FN = "/Game/UI/Widgets/Other/VehicleVendorButton.VehicleVendorButton_C:BndEvt__VehicleVendorButton_Button_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature" }
+BD.VB.hook = function()
+    local f = StaticFindObject(BD.VB.FN)
+    if not dnValid(f) or BD.VB.fn == f:GetAddress() then return end
+    local ok = pcall(RegisterHook, BD.VB.FN, function(ctx)
+        if dnIsHost() then return end
+        local good, e = pcall(function()
+            local b = ctx:get()
+            local name = b.Vehicle:GetFName():ToString()
+            local price = tonumber((b.Price:ToString():gsub("[^%d]", "")))
+            if not price then log("VB: no price on " .. name); return end
+            if os.clock() - (BD.VB.at or -9) < 1 then return end   -- a double click buys one
+            BD.VB.at = os.clock()
+            local me = dnLocalPC().Pawn
+            bdForward(me, me.BP_JigMultiplayer, { A = BD.VB.TAG, B = bdHash(name), C = price, D = 0 })
+            log(("VB: asked the host for %s at %d"):format(name, price))
+            -- my own game's answer doesn't count, the host sends the real one
+            gameDelay(1, function()
+                for _, w in ipairs(FindAllOf("NotficationUI_C") or {}) do
+                    if dnValid(w) and dnValid(safe(function() return w:GetParent() end, nil)) and w.NotificationDetailsStruct[BD.NT.MSG]:ToString() == "Not enough money" then w:RemoveFromParent() end
+                end
+                pcall(BD.vehGhosts)
+            end)
+        end)
+        if not good then log("VB: " .. tostring(e):sub(1, 160)) end
+    end)
+    if ok then BD.VB.fn = f:GetAddress(); log("VB: hooked the vehicle trader's buttons") end
+end
+BD.VB.say = function(who, txt)
+    pcall(function() who.Controller:ClientMessage("|" .. txt, FName(BD.NT.TYPE), 0.0) end)
+end
+BD.VB.rx = function(who, u)
+    -- the car and its price from the host's own list
+    local cls, price
+    local row = StaticFindObject("/Game/Blueprints/Vehicles/Spawner/DT_VehicleInfo.DT_VehicleInfo"):FindRow("Trader")
+    local list = row.Vehicles_14_6F62AF3348A4068731BE22ACF609D1D5
+    for i = 1, #list do
+        local c = list[i].Vehicles_11_54A68FE74C492D4E1322A1A28870318A
+        if dnValid(c) and bdHash(c:GetFName():ToString()) == u.B then
+            cls, price = c, math.floor(list[i].Price_10_6F62AF3348A4068731BE22ACF609D1D5 + 0.5)
+        end
+    end
+    local sp, cash = FindFirstOf("BP_VehicleTraderSpawner_C"), StaticFindObject("/Game/Inventory/Items/DataAssets/Currency/DA_Money.DA_Money")
+    if not (cls and dnValid(sp) and dnValid(cash)) then log("VB: a joiner wants a car I can't make"); return end
+    local jig = who.BP_JigMultiplayer
+    local function money()
+        local n, t = 0, {}
+        for _, it in ipairs(BD.PJ.itemsOf(jig)) do
+            if it.path:find("DA_Money", 1, true) then n = n + it.n; t[it.g.A .. "," .. it.g.B] = it end
+        end
+        return n, t
+    end
+    local name, have, was = cls:GetFName():ToString(), money()
+    if have < price then
+        log(("VB: a joiner has %d, %s costs %d"):format(have, name, price))
+        BD.VB.say(who, "Not enough money")
+        return
+    end
+    jig:TakeMoney(price, cash, {})
+    sp:SpawnVehicle(cls)
+    -- their screen: each stack that got smaller, 0 takes it away
+    local left, now = money()
+    for k, it in pairs(was) do
+        local n = now[k] and now[k].n or 0
+        if n ~= it.n then jig:CLIENT_UpdateCount(jig, it.g, n, { A = 0, B = 0, C = 0, D = 0 }) end
+    end
+    log(("VB: a joiner bought %s for %d (money %d -> %d)"):format(name, price, have, left))
+    BD.VB.say(who, "Vehicle bought")
+end
+-- op142: "vehicles despawning with all loot in their storage". Not recreated.
+-- Host: write down when a car goes missing or is suddenly somewhere else.
+BD.VW = { cars = {}, n = 0 }
+BD.VW.tick = function()
+    if not dnIsHost() then return end
+    local men, now = {}, {}
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        if dnValid(p) and dnValid(safe(function() return p.Controller end, nil)) then men[#men + 1] = p:K2_GetActorLocation() end
+    end
+    if #men == 0 then BD.VW.cars = {}; return end   -- main menu, loading
+    local function near(l)
+        local d = 1e9
+        for _, m in ipairs(men) do d = math.min(d, math.sqrt((m.X - l.X) ^ 2 + (m.Y - l.Y) ^ 2) / 100) end
+        return d
+    end
+    local function note(txt) BD.VW.n = BD.VW.n + 1; if BD.VW.n <= 40 then log("VW: " .. txt) end end
+    for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
+        if BD.here(v) then
+            local k = v:GetFName():ToString() .. v:GetAddress()
+            local l, was = v:K2_GetActorLocation(), BD.VW.cars[k]
+            local c = { cls = className(v), X = l.X, Y = l.Y, Z = l.Z, items = was and was.items or 0 }
+            if near(l) < 150 or not was then
+                c.items = 0
+                for _ in pairs(BD.PJ.contents(v) or {}) do c.items = c.items + 1 end
+            end
+            now[k] = c
+            if was then
+                local d = math.sqrt((l.X - was.X) ^ 2 + (l.Y - was.Y) ^ 2 + (l.Z - was.Z) ^ 2) / 100
+                if d > 300 or was.Z - l.Z > 10000 then
+                    note(("%s jumped %.0f m, %.0f,%.0f,%.0f -> %.0f,%.0f,%.0f, %d items in it"):format(c.cls, d, was.X, was.Y, was.Z, l.X, l.Y, l.Z, c.items))
+                end
+            end
+        end
+    end
+    for k, c in pairs(BD.VW.cars) do
+        if not now[k] then note(("%s is gone, last at %.0f,%.0f,%.0f with %d items in it, %.0f m from the nearest player"):format(c.cls, c.X, c.Y, c.Z, c.items, near(c))) end
+    end
+    BD.VW.cars = now
+end
+gameLoop(5000, function()
+    local ok, e = pcall(BD.VW.tick)
+    if not ok and not BD.VW.err then BD.VW.err = true; log("VW: " .. tostring(e):sub(1, 200)) end
+end)
 BD.vehGhosts = function()
     if dnIsHost() then return end
+    BD.VB.hook()
     for _, v in ipairs(safe(function() return FindAllOf("BP_VehicleMaster_C") end, nil) or {}) do
         -- by what it is, not by a list of addresses: a car that spawns later can get
         -- the address of a hidden one that's gone, and was left standing there
@@ -10050,7 +10230,8 @@ end
 -- name it sets itself on connect ("SDMP-<computer>-<user>") since the plain
 -- IP connection gives every session a random name.
 --   * saved every 30s while they're alive and loaded
---   * a joiner who died starts fresh (their next save overwrites the old one)
+--   * a joiner who died starts fresh (their next save overwrites the old one),
+--     or keeps their things when the host plays with "keep inventory" (PJ.keeps)
 -- On by default (joiner_saves=false in config.txt turns it off). Verified with
 -- persisttest: a fresh body got 28 of 29 items and its clothes back and kept
 -- them (the odd one out was a duplicate of an item the host still had).
@@ -10457,7 +10638,43 @@ PJ.hasSave = function(id)
     if tonumber(m.items) == 0 then return nil end
     return m
 end
-PJ.load = function(p, id)
+-- The game's "keep inventory" setting: a dead player drops no loot bag, their
+-- things wait on the controller, and the game's own respawn puts them on the new
+-- body. Joiners don't go through that respawn (it is made for player 0), so they
+-- got the starting clothes and what they had was gone. Now the dead body's things
+-- are saved and loaded into the new one. (LoseAllItemsOnDeath comes first in the game.)
+PJ.cvar = function(name)
+    return safe(function() return StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):GetConsoleVariableBoolValue(name) end, false) == true
+end
+PJ.keeps = function() return PJ.cvar("Difficulty.KeepInventory") and not PJ.cvar("Difficulty.LoseAllItemsOnDeath") end
+-- The game keeps a dead joiner's things on player 0's controller. When the host is
+-- dead too and hasn't respawned yet, that replaced the host's own: put them back.
+PJ.hostKeep = function()
+    local b, pc = DN.hostPawn, dnLocalPC()
+    if not (dnValid(b) and dnValid(pc) and safe(function() return b["PlayerDead?"] end, false) == true) then return end
+    local ok, e = pcall(function()
+        local k, jig = pc.KeepInventory, b.BP_JigMultiplayer
+        k.MainJigContainers_15_DA110C204443D2AB30E541A1550FC694 = jig.MainJigContainers
+        k.MainUIDs_16_CFDC4BBB4BB8861F7FAD1A9EED2D8711 = jig.MainContainersIDs
+        k.Weights_10_948F84EE41B20820DD51D98A692CD033 = jig.InventoryWeight
+    end)
+    log("PJ: both of us are dead, the host's kept things put back -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 160)))
+end
+PJ.keepFrom = function(p, id)
+    PJ.hostKeep()
+    local n = PJ.itemCount(p)
+    if n < 1 then log("PJ: keep inventory is on, but " .. id .. "'s body has nothing on it"); return false end
+    local ok, why = PJ.saveSlot(p, "SDMP_" .. id)
+    if ok then
+        -- only the things: a dead body's health is no good to anyone
+        local m = PJ.readMeta(id) or {}
+        m.items, m.saved, m.slot = n, os.time(), "SDMP_" .. id
+        pjWriteMeta(id, m)
+    end
+    log(("PJ: keep inventory is on, %s died with %d items, kept -> %s %s"):format(id, n, tostring(ok), why or ""))
+    return ok
+end
+PJ.load = function(p, id, itemsOnly)
     local m = PJ.hasSave(id)
     if not m then return false, "no save" end
     local before = PJ.itemCount(p)
@@ -10466,14 +10683,14 @@ PJ.load = function(p, id)
         ok, why = PJ.loadSlot(p, "SDMP_" .. id .. "_bak")
         log(("PJ: %s's save can't be read, used the second copy -> %s"):format(id, tostring(ok)))
     end
-    for _, sdef in ipairs(PJ_STATS) do
+    for _, sdef in ipairs(itemsOnly and {} or PJ_STATS) do
         local v = tonumber(m[sdef[1] .. "_" .. sdef[2]])
         -- saves from before the 2026-11 update used the old component name
         if not v and sdef[1] == "Hunger&ThirstComponent" then v = tonumber(m["HungerThirstComponent_" .. sdef[2]]) end
         if v then pcall(function() PJ.statOwner(p, sdef[1])[sdef[2]] = v end) end
     end
     local h = tonumber(m.MedicalComponent_Health)
-    if h and h > 0 then pcall(function() p:SendHealthToClient(h) end) end
+    if h and h > 0 and not itemsOnly then pcall(function() p:SendHealthToClient(h) end) end
     log(("PJ: load into %s: items %d -> %d right after (save says %s) %s"):format(id, before, (PJ.itemCount(p)), tostring(m.items), why or ""))
     return ok, why
 end
@@ -10576,7 +10793,18 @@ PJ.hostTick = function()
                 local addr = p:GetAddress()
                 local dead = safe(function() return p["PlayerDead?"] end, false)
                 if dead then
-                    st.died = true
+                    if not st.died then
+                        st.died = true
+                        -- not ready: they died before their things were on this body
+                        st.kept = nil
+                        if st.ready and st.pawn == addr and PJ.keeps() then
+                            local good, e = pcall(PJ.keepFrom, p, id)
+                            st.kept = good and e or nil
+                            if not good then log("PJ: keep inventory: " .. tostring(e):sub(1, 200)) end
+                        elseif not st.ready and PJ.keeps() then
+                            st.kept = true   -- the save still has them
+                        end
+                    end
                 elseif st.pawn ~= addr then
                     -- a new body for this joiner: a reconnect gets its things back,
                     -- a respawn after death starts over
@@ -10595,7 +10823,11 @@ PJ.hostTick = function()
                         local good, e = pcall(PJ.W.pick, id)
                         if not good then log("PJ: world copy: " .. tostring(e):sub(1, 200)) end
                     end
-                    if st.died and not PJ.testReconnect then
+                    if st.died and st.kept and not PJ.testReconnect and PJ.hasSave(id) then
+                        st.died, st.itemsOnly = false, true
+                        st.loadAt, st.tries = setUp, 0
+                        log("PJ: " .. id .. " respawned after dying - keep inventory is on, they get their things back")
+                    elseif st.died and not PJ.testReconnect then
                         st.died = false; st.ready = true; st.kitAt = setUp; PJ.anyReady = true
                         log("PJ: " .. id .. " respawned after dying - starting fresh")
                     elseif PJ.hasSave(id) then
@@ -10612,7 +10844,7 @@ PJ.hostTick = function()
                     if nc < 1 and now < st.loadAt + 20 then goto continue end   -- inventory not built yet
                     st.loadAt = nil
                     local extra = PJ.extras(PJ.contents(p), PJ.base[addr] or {})
-                    local ok, why = PJ.load(p, id)
+                    local ok, why = PJ.load(p, id, st.itemsOnly)
                     if #extra > 0 then
                         -- picked up before the save loaded: add it back on top
                         gameDelay(1500, function()
@@ -10640,8 +10872,9 @@ PJ.hostTick = function()
                     PJ.backup(id, have >= (st.want or 0) / 2 and "as they joined" or "the load came up short")
                     st.readyAt, st.ready = nil, true
                     PJ.anyReady = true
+                    local kept = st.itemsOnly; st.itemsOnly = nil
                     log(("PJ: %s now has %d items (save had %s), health %s"):format(id, have, tostring(st.want), tostring(dnHealth(p))))
-                    if have > 1 then pcall(dnNotify, "Welcome back - your things were restored", p) end
+                    if have > 1 then pcall(dnNotify, kept and "You kept your things" or "Welcome back - your things were restored", p) end
                 elseif st.kitAt and now >= st.kitAt then
                     local _, nc = PJ.itemCount(p)
                     if nc < 8 and now < st.kitAt + 20 then goto continue end   -- inventory not built yet
@@ -14216,7 +14449,7 @@ do
                     DN.back[key] = nil
                     if b then
                         local ok = safe(function() return p:K2_TeleportTo({ X = b.X, Y = b.Y, Z = b.Z + 20.0 }, b.rot or rot) end, false)
-                        alog(("the host's respawn took the joiner's body - put them back where they stood -> %s"):format(tostring(ok)))
+                        alog(((b.bed and "joiner respawned at the spawn point they set" or "the host's respawn took the joiner's body - put them back where they stood") .. " -> %s"):format(tostring(ok)))
                     elseif hl then
                         local ok, spot, far = A.putByHost(p, hl, rot)
                         alog(("moved joiner next to host -> %s (spot %d, %.0f from the camera)"):format(tostring(ok), spot, far))
@@ -14277,6 +14510,8 @@ do
                             end)
                             pcall(dnPublish, np, 0)
                         end
+                        local sp = SL.spawns[key]   -- they set a spawn point at a bed
+                        if sp then DN.back[key] = { X = sp.X, Y = sp.Y, Z = sp.Z, t = os.clock() + 60, bed = true } end
                         if A.handled then A.handled[key] = nil end   -- move the new body next to the host
                         if A.seen then A.seen[key] = 0 end
                     end
