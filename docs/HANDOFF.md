@@ -1945,3 +1945,4 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   the joiner was in 1 s too late. Joining took 20-29 s that evening, against 14-19 s in the
   afternoon; the old version was as slow in the same hour (two other test processes used ~40% of
   the CPU). The test now waits for the joiner and the well; passed twice.
+- 0.1.27-beta released 2026-12-27 on Nexus and Discord (zip md5 9e62a14b6a012f8893f29935744c49e6, 0.1.26 archived).
