@@ -5226,6 +5226,9 @@ BD.receive = function(jig, payload)
         if not ok then log("PK: " .. tostring(err):sub(1, 150)) end
         return
     end
+    if u.A == BD.VEH_GAS or u.A == BD.VEH_FIX then gameDelay(1, function() local ok, e = pcall(BD.vehTopUp, u); if not ok then log("VH: " .. tostring(e):sub(1, 150)) end end); return end
+    if u.A == BD.NV.TAG then gameDelay(1, function() local ok, e = pcall(BD.NV.rx, who, u); if not ok then log("NV: " .. tostring(e):sub(1, 150)) end end); return end
+    if u.A == BD.LAB.TAG then gameDelay(1, function() local ok, e = pcall(BD.LAB.fromJoiner, u); if not ok then log("LAB: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.VEH_IN or u.A == BD.VEH_OUT or u.A == BD.VEH_INPUT then
         local function go()
             local ok, err = pcall(BD.vehRx, who, u)
@@ -6079,6 +6082,7 @@ BD.OWN.hook = function()
             end
             res:set(true)
             BD.OWN.at = nil
+            BD.OWN.used, BD.OWN.usedAt = bdPath(da):match("([%w_]+)$"), os.clock()
             log(("OWN: used %s x%d, asked the host to take it"):format(bdPath(da):match("([%w_]+)$") or "?", want))
         end)
         if not good then log("OWN: use " .. tostring(e):sub(1, 200)) end
@@ -6147,6 +6151,7 @@ end
 BD.gearTick = function()
     pcall(BD.PU.hook)
     pcall(BD.HV.hook)
+    pcall(BD.vehTopHook); pcall(BD.NV.hook); pcall(BD.ON.hook); pcall(BD.LZ.hook); pcall(BD.LAB.hook)
     pcall(BD.RL.hook)
     if dnIsHost() then pcall(BD.MK.tick); return end
     if not BD.talkOver then
@@ -7389,6 +7394,31 @@ BD.twinSweep = function()
             end
         end
     end
+    BD.crateSweep()
+end
+-- The same goes for crates. Supply crates, hidden caches, briefcases and the
+-- boxes in some buildings are put down by each game for itself: a joiner had
+-- their own copy inside the host's, and it was always empty (ShariDC). Which of
+-- the two F picked was luck. The host fills crates, so only the host's are real.
+BD.crateSweep = function()
+    BD.crateN = (BD.crateN or 0) + 1
+    if BD.crateN % 3 ~= 1 or not worldSettled() then return end
+    local n, was, now = 0, BD.crateOwn or {}, {}
+    local me = safe(function() return dnLocalPC().Pawn end, nil)
+    local open = dnValid(me) and safe(function() return me.BP_JigMultiplayer.InventoryWidgetRef:IsInViewport() end, false)
+    for _, a in ipairs(safe(function() return FindAllOf("BP_LootContainer_C") end, nil) or {}) do
+        if BD.here(a) and safe(function() return a:GetLocalRole() end, 0) == 3 and safe(function() return a.bReplicates end, false) then
+            local k = a:GetAddress()
+            now[k] = true
+            -- seen twice, and not while an inventory is open
+            if was[k] and not open then
+                BD.PF.unmark(a)
+                if pcall(function() a:K2_DestroyActor() end) then n = n + 1; now[k] = nil end
+            end
+        end
+    end
+    BD.crateOwn = now
+    if n > 0 then log(("TW: removed %d empty crate(s) only this machine had"):format(n)) end
 end
 -- Flashlights and gun lights. Before a light comes on the game looks for a
 -- charged battery in it, and only the host knows what is inside items: on a
@@ -7609,6 +7639,7 @@ end
 --                      on the real vehicle, whose movement replicates back
 --   joiner gets out -> "SDVX"; the host unseats them by the driver door
 BD.VEH_IN, BD.VEH_OUT, BD.VEH_INPUT = 0x53445645, 0x53445658, 0x53445649
+BD.VEH_GAS, BD.VEH_FIX = 0x53445647, 0x53445646
 BD.vh = { seat = {}, keys = {} }
 BD.vehMove = function(v)
     return safe(function() return v.VehicleMovementComponent end, nil) or safe(function() return v:GetVehicleMovementComponent() end, nil)
@@ -8346,6 +8377,389 @@ WS.rx = function(slot, v)
         end
     end
 end
+-- Filling up or repairing a vehicle. The game works it out on the machine of
+-- whoever does it and tells the server through the vehicle, which a joiner
+-- doesn't own: the gas can was gone, the fuel jumped up, and the host's old
+-- number came back a moment later. Tell the host which vehicle it was.
+BD.vehTopHook = function()
+    if BD.vh.topOk or dnIsHost() or not dnValid(BD.vehCls("UseGasCan")) then return end
+    BD.vh.topOk = true
+    local function used(what) return BD.OWN.usedAt and os.clock() - BD.OWN.usedAt < 0.2 and BD.OWN.used == what end
+    local ok, e = pcall(function()
+        RegisterHook(BD.vehCls("UseGasCan", true), function(ctx)
+            if dnIsHost() or not used("DA_GasCan") then return end
+            BD.OWN.usedAt = nil
+            log("VH: filled up, told the host -> " .. tostring(BD.vehSend(BD.VEH_GAS, ctx:get())))
+        end)
+        RegisterHook(BD.vehCls("VehicleEngineFX", true), function(ctx)
+            if dnIsHost() or not used("DA_VehicleRepairKit") then return end
+            BD.OWN.usedAt = nil
+            log("VH: repaired a vehicle, told the host -> " .. tostring(BD.vehSend(BD.VEH_FIX, ctx:get())))
+        end)
+    end)
+    log("VH: fuel and repair hooks -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120)))
+end
+-- the vehicle class's own path to a function, from any vehicle around
+BD.vehCls = function(fn, name)
+    local c = (BD.vehCars()[1] or {}).v
+    c = dnValid(c) and c:GetClass()
+    for _ = 1, 6 do
+        if not dnValid(c) then return nil end
+        if c:GetFName():ToString() == "BP_VehicleMaster_C" then
+            local p = (c:GetFullName():match(" (.+)$") or "") .. ":" .. fn
+            return name and p or StaticFindObject(p)
+        end
+        c = c:GetSuperStruct()
+    end
+end
+-- host: the same sum the game does
+BD.vehTopUp = function(u)
+    local v = BD.vehFind(u)
+    if not v then log("VH: a joiner filled up or repaired a vehicle I can't find"); return end
+    local gas = u.A == BD.VEH_GAS
+    local c = gas and v.FuelComponent or v.VehicleHealthComponent
+    local cur, max = gas and "CurrentFuel" or "CurrentHealth", gas and "MaxFuel" or "MaxHealth"
+    local was = c[cur]
+    c[cur] = math.max(0, math.min(c[max], was + c[max] / 2))
+    if gas then
+        c.Empty = false
+        pcall(function() v:Svr_UpdateFuel(c[cur]) end)
+        pcall(function() c:UpdateUIFuel(c.CurrentFuel, c.MaxFuel) end)
+    else
+        v["EngineOn?"] = true
+        pcall(function() v:VehicleEngineFX(false) end)
+        pcall(function() v:Svr_UpdateEngine(c[cur]) end)
+    end
+    log(("VH: a joiner %s %s: %.0f -> %.0f of %.0f"):format(gas and "filled up" or "repaired", className(v), was, c[cur], c[max]))
+end
+-- Notes about somebody else. "Suffering from 'Bleeding'" and the like go up on
+-- every machine that hears of it, whoever it is about.
+BD.ON = { N = 0, at = {} }
+BD.ON.whose = function(o)
+    for _ = 1, 5 do
+        if not dnValid(o) then return nil end
+        if className(o) == "BP_PlayerCharacter_C" then return o end
+        local up = safe(function() return o:GetAttachParentActor() end, nil)
+        if not (up and dnValid(up)) then up = safe(function() return o:GetOwner() end, nil) end
+        o = up
+    end
+end
+BD.ON.hook = function()
+    local fn = "/Game/Blueprints/GameFunctionLibrary.GameFunctionLibrary_C:CreateNotificationUI"
+    if BD.ON.on or not dnValid(StaticFindObject(fn)) then return end
+    BD.ON.on = true
+    local ok, err = pcall(RegisterHook, fn, function(_, msg, icon, _, _, _, world)
+        local good, e = pcall(function()
+            local src = world:get()
+            local p = BD.ON.whose(src)
+            if not p or p:IsLocallyControlled() then return end
+            local txt, best, bn = msg:get():ToString(), nil, nil
+            for _, w in ipairs(FindAllOf("NotficationUI_C") or {}) do
+                if dnValid(w) and dnValid(safe(function() return w:GetParent() end, nil)) and w.NotificationDetailsStruct[BD.NT.MSG]:ToString() == txt then
+                    -- names count down: the lowest is the newest
+                    local n = tonumber(w:GetFName():ToString():match("_(%d+)$")) or 0
+                    if not bn or n < bn then best, bn = w, n end
+                end
+            end
+            if best then best:RemoveFromParent() end
+            BD.ON.N = BD.ON.N + 1
+            if BD.ON.N <= 10 then log(("NT: '%s' was about the other player, took it off my screen -> %s"):format(txt, tostring(best ~= nil))) end
+            -- their batteries are only looked at here, so they'd never know
+            if dnIsHost() and className(src) == "BatteryComponent_C" and os.clock() - (BD.ON.at[txt] or -99) > 10 then
+                BD.ON.at[txt] = os.clock()
+                local i = icon:get()
+                p.Controller:ClientMessage((dnValid(i) and bdPath(i) or "") .. "|" .. txt, FName(BD.NT.TYPE), 0.0)
+            end
+        end)
+        if not good and not BD.ON.err then BD.ON.err = true; log("NT: " .. tostring(e):sub(1, 200)) end
+    end)
+    log("NT: hook on notes about others -> " .. tostring(ok) .. (ok and "" or " " .. tostring(err):sub(1, 120)))
+end
+-- Laser sights. Every machine draws every laser to the middle of its own
+-- screen, so the other player's laser pointed where you looked. For theirs,
+-- work out where they aim, the way the game does it for your own.
+BD.LZ = { CLS = { "BP_SmallTacticalLaserSightLocalAttachment", "BP_TacticalLaserLightComboLocalAttachment" }, on = {}, at = {} }
+BD.LZ.trace = function(att, a, b, skip)
+    local hit = {}
+    local col = { R = 0.0, G = 0.0, B = 0.0, A = 0.0 }
+    local ok = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):LineTraceSingle(att, a, b, BD.LZ.chan or 6, false, skip, 0, hit, true, col, col, 0.0)
+    if ok ~= true then return nil end
+    local l = hit.Location or (hit.OutHit and hit.OutHit.Location)
+    return l and { X = l.X, Y = l.Y, Z = l.Z } or nil
+end
+BD.LZ.fix = function(att)
+    local k, now = att:GetAddress(), os.clock()
+    local c = BD.LZ.at[k]
+    if not c or now - c.who > 1 or now < c.who then
+        local o, gun = BD.LT.gunOwner(att)
+        c = { who = now, o = o, gun = gun, t = -1, mine = not o or o:IsLocallyControlled() }
+        BD.LZ.at[k] = c
+    end
+    if c.mine or not dnValid(c.o) then return end
+    if now - c.t > 0.03 then
+        c.t = now
+        local r = c.o:GetBaseAimRotation()
+        local e = c.o:K2_GetActorLocation()
+        local h = tonumber(safe(function() return c.o.BaseEyeHeight end, 64)) or 64
+        local p, y = math.rad(r.Pitch), math.rad(r.Yaw)
+        local d = { X = math.cos(p) * math.cos(y), Y = math.cos(p) * math.sin(y), Z = math.sin(p) }
+        local from = { X = e.X, Y = e.Y, Z = e.Z + h }
+        local to = { X = from.X + d.X * 5000, Y = from.Y + d.Y * 5000, Z = from.Z + d.Z * 5000 }
+        local skip = { c.o, c.gun }
+        to = BD.LZ.trace(att, from, to, skip) or to
+        c.to = BD.LZ.trace(att, att.NS_LaserSight:K2_GetComponentLocation(), to, skip) or to
+        if not BD.LZ.said then BD.LZ.said = true; log("LZ: drawing the other player's laser where they aim") end
+    end
+    if c.to then att.NS_LaserSight:SetVectorParameter(FName("User.Beam End"), c.to) end
+end
+BD.LZ.hook = function()
+    for _, cn in ipairs(BD.LZ.CLS) do
+        local fn = "/Game/Inventory/Items/LocalAttachments/Tactical/" .. cn .. "." .. cn .. "_C:Event_Laser"
+        if not BD.LZ.on[cn] and dnValid(StaticFindObject(fn)) then
+            BD.LZ.on[cn] = true
+            local ok, e = pcall(RegisterHook, fn, function(ctx)
+                local good, err = pcall(function() BD.LZ.fix(ctx:get()) end)
+                if not good and not BD.LZ.err then BD.LZ.err = true; log("LZ: " .. tostring(err):sub(1, 200)) end
+            end)
+            log(("LZ: laser hook on %s -> %s %s"):format(cn, tostring(ok), ok and "" or tostring(e):sub(1, 120)))
+        end
+    end
+end
+-- Night vision. N looks for the goggles' battery in a list only the host has,
+-- so for a joiner nothing happened at all. The joiner turns it on, the host
+-- checks the battery, runs it down and says how much is left.
+BD.NV = { TAG = 0x53444E56, K = 84, NONE = 500000, users = {}, on = false, at = 0 }
+BD.NV.hook = function()
+    local fn = "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:NightVisionBatteryCheck"
+    if BD.NV.hk or dnIsHost() or not dnValid(StaticFindObject(fn)) then return end
+    BD.NV.hk = true
+    local ok, e = pcall(RegisterHook, fn, function(ctx, good)
+        if dnIsHost() then return end
+        pcall(function()
+            if good:get() ~= true and ctx:get():IsLocallyControlled() then good:set(true) end
+        end)
+    end)
+    log("NV: night vision hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120)))
+end
+-- joiner: say when it goes on or off, and again every 3 s while on
+BD.NV.tick = function()
+    local now = os.clock()
+    if not dnIsHost() then
+        local me = safe(function() return dnLocalPC().Pawn end, nil)
+        if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+        local on = safe(function() return me["PlayerUsingNightVision?"] end, false) == true
+        if on ~= BD.NV.on or (on and now - BD.NV.at > 3) then
+            if on ~= BD.NV.on then log("NV: my night vision is " .. (on and "on" or "off")) end
+            BD.NV.on, BD.NV.at = on, now
+            bdForward(me, me.BP_JigMultiplayer, { A = BD.NV.TAG, B = on and 1 or 0, C = 0, D = 0 })
+        end
+        return
+    end
+    for k, r in pairs(BD.NV.users) do
+        if not dnValid(r.p) or now - r.heard > 8 then BD.NV.users[k] = nil
+        elseif now - r.at >= 1 then
+            local dt = math.min(3, now - r.at)
+            r.at = now
+            BD.NV.drain(r.p, dt)
+        end
+    end
+end
+-- host: the battery inside a joiner's goggles, or nil
+BD.NV.battery = function(who)
+    local jig, o = who.BP_JigMultiplayer, {}
+    who.BP_JigHelperComp:GetEquipmentUID({ TagName = FName("Jig.PlayerSlot.Headwear") }, o)
+    local helm = bdGuid(o.A and o or o.Value or {})
+    if helm.A == 0 and helm.B == 0 then return nil end
+    local by, inside = {}, {}
+    local function key(g) return g.A .. "," .. g.B .. "," .. g.C .. "," .. g.D end
+    local mc = jig.MainJigContainers
+    for i = 1, #mc do
+        local items = mc[i]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"]
+        for j = 1, #items do
+            local it = safe(function() return items[j]:get() end, nil) or items[j]
+            local g = bdGuid(it["UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68"])
+            local info = it["ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7"]
+            local e = { g = g, da = info["ItemID_28_01CA27D84AF7D1014D9E2E83894C1848"], sub = {},
+                        dur = safe(function() return info["Durability_22_A3557C454274D193D47AB9B71FB0C0CA"].X end, 0) }
+            local sc = it["SubContainers_35_9B8F8C174A191BE2B5DAE19C1EB3FAAE"]
+            for n = 1, #sc do
+                local s = safe(function() return sc[n]:get() end, nil) or sc[n]
+                e.sub[n] = key(bdGuid(s["UniqueID_9_C5CA265F40546A19DEB2539CEC625BC7"]))
+            end
+            by[key(g)] = e
+            local m = key(bdGuid(it["ContainerMotherID_38_33D59C5047C31FF0367835AAF5ABE05D"]))
+            inside[m] = inside[m] or {}
+            table.insert(inside[m], e)
+        end
+    end
+    local h = by[key(helm)]
+    for _, s in ipairs(h and h.sub or {}) do
+        for _, nv in ipairs(inside[s] or {}) do
+            if dnValid(nv.da) and nv.da:GetFName():ToString():find("NVG") then
+                for _, b in ipairs(nv.sub) do if inside[b] then return inside[b][1] end end
+            end
+        end
+    end
+end
+BD.NV.drain = function(who, dt)
+    local b, val = BD.NV.battery(who), BD.NV.NONE
+    if b then
+        local left = tonumber(b.dur) or 0
+        if dt > 0 and left > 0 then
+            local mult = safe(function() return StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):GetConsoleVariableFloatValue("Difficulty.BatteryDepletionMultiplier") end, 1)
+            local r = {}
+            who.BP_JigMultiplayer:ServerFuncUpdateDurabilityByUID(b.g, 0.15 * dt * mult, false, r)
+            left = tonumber(r.NewDur) or left
+        end
+        val = math.floor(math.max(0, math.min(400, left)) * 1000)
+    end
+    who:Client_UpdateOxygenUI(PK.OXY - (BD.NV.K * 1000000 + val))
+    return val
+end
+BD.NV.rx = function(who, u)
+    local k = who:GetAddress()
+    local r = BD.NV.users[k]
+    if u.B ~= 1 then BD.NV.users[k] = nil; if r then log("NV: a joiner's night vision is off") end return end
+    if r then r.heard = os.clock(); return end
+    BD.NV.users[k] = { p = who, heard = os.clock(), at = os.clock() }
+    log("NV: a joiner's night vision is on, battery " .. tostring(BD.NV.drain(who, 0) / 1000))
+end
+-- joiner: what the host says is left
+BD.NV.told = function(me, val)
+    if safe(function() return me["PlayerUsingNightVision?"] end, false) ~= true then return end
+    if val > 0 and val ~= BD.NV.NONE then pcall(function() me.InGameUI:GetNightVisionDurability(val / 1000) end); return end
+    gameDelay(1, function()
+        pcall(function() me:NightVisionOn(false) end)
+        if val == BD.NV.NONE then
+            pcall(function() StaticFindObject("/Game/Blueprints/GameFunctionLibrary.Default__GameFunctionLibrary_C"):CreateNotificationUI(FText("No Battery"), nil, { R = 1.0, G = 1.0, B = 1.0, A = 1.0 }, 2.0, false, me) end)
+        end
+        log("NV: " .. (val == 0 and "the battery is empty" or "no battery in it") .. ", night vision off")
+    end)
+end
+gameLoop(250, function() if worldSettled() then pcall(BD.NV.tick) end end)
+-- The laboratories' lights. Switches, stairwell lights, circuit boxes and the
+-- doors they unlock belong to each game on its own: both players had to switch
+-- the lights on for themselves. The host sends how all of them stand, seven to
+-- a number, when one changes and every 10 s; what a joiner switches is sent to
+-- the host as "this one now stands like that", so nothing flips twice.
+BD.LAB = { TAG = 0x53444C42, K = 85, list = {}, last = {}, at = -99, sentAt = -99, n = 0,
+    CLS = { "BP_LaboratoryLightSwitch_C", "BP_LaboratoryStairwellLight_C", "BP_LaboratoryCircuitBox_C", "BP_LaboratorySecureDoors_C" },
+    PRESS = { { "Lights/BP_LaboratoryLightSwitch", "OnExecuteInteract", 1 }, { "Lights/Stairwell/BP_LaboratoryStairwellLightSwitch", "OnExecuteInteract", 14 },
+              { "BP_LaboratoryCircuitBox", "OnExecuteInteract", 5 }, { "BP_LaboratoryCircuitBox", "Damage_Object", 5 } }, hk = {} }
+BD.LAB.find = function()
+    if os.clock() - BD.LAB.at < 15 then return end
+    BD.LAB.at = os.clock()
+    local l = {}
+    for ci, cn in ipairs(BD.LAB.CLS) do
+        for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            local p = BD.here(a) and safe(function() return a:K2_GetActorLocation() end, nil)
+            if p then l[#l + 1] = { a = a, c = ci, s = ("%d %08.0f %08.0f %08.0f"):format(ci, p.X + 5e6, p.Y + 5e6, p.Z + 5e6) } end
+        end
+    end
+    table.sort(l, function(a, b) return a.s < b.s end)
+    BD.LAB.list = l
+end
+-- 0 = as it was made, 1..3
+BD.LAB.get = function(e)
+    local a = e.a
+    if not dnValid(a) then return 0 end
+    return safe(function()
+        if e.c == 1 then return a["On?"] and 1 or a["Off?"] and 2 or a["Warning?"] and 3 or 0 end
+        if e.c == 2 then return a.PointLight.Intensity > 0 and 1 or 2 end
+        if e.c == 3 then return (not a["CanInteract?"] and not a["DoorClosed?"]) and 2 or not a["DoorClosed?"] and 1 or 0 end
+        return a.Unlocked and 1 or 0
+    end, 0)
+end
+BD.LAB.set = function(e, st)
+    local a = e.a
+    if st == 0 or not dnValid(a) or BD.LAB.get(e) == st then return false end
+    return pcall(function()
+        if e.c == 1 then
+            local n = ({ "On?", "Off?", "Warning?" })[st]
+            a[n] = true
+            a["OnRep_" .. n](a)
+        elseif e.c == 2 then
+            a.PointLight:SetIntensity(st == 1 and 1.5 or 0.0)
+            if st == 1 then a.Audio:Activate(true) else a.Audio:Deactivate() end
+        elseif e.c == 3 then
+            if a["DoorClosed?"] then a:Event_Door() end
+            if st == 2 then gameDelay(1500, function() if dnValid(a) then a["CanInteract?"] = false; pcall(function() a.ParticleSystem:Deactivate() end) end end) end
+        else
+            a.Unlocked = true
+            a:OnRep_Unlocked()
+        end
+    end)
+end
+BD.LAB.hook = function()
+    if dnIsHost() then return end
+    for i, d in ipairs(BD.LAB.PRESS) do
+        local fn = ("/Game/Blueprints/Laboratory/Blueprints/%s.%s_C:%s"):format(d[1], d[1]:match("([%w_]+)$"), d[2])
+        if not BD.LAB.hk[i] and dnValid(StaticFindObject(fn)) then
+            BD.LAB.hk[i] = true
+            local ok = pcall(RegisterHook, fn, function() if not dnIsHost() then BD.LAB.mine = math.max(BD.LAB.mine or 0, os.clock() + d[3]) end end)
+            log(("LAB: hook on %s %s -> %s"):format(d[1]:match("([%w_]+)$"), d[2], tostring(ok)))
+        end
+    end
+end
+BD.LAB.tick = function()
+    local host, now = dnIsHost(), os.clock()
+    if host and not (PK.on and next(PK.idx or {})) then return end
+    BD.LAB.n = BD.LAB.n + 1
+    local press = not host and BD.LAB.mine and now < BD.LAB.mine + 0.5
+    if BD.LAB.n % 4 ~= 0 and not press then return end
+    BD.LAB.find()
+    local l, last = BD.LAB.list, BD.LAB.last
+    if #l == 0 then return end
+    if not host then
+        -- only what changes shortly after this player touched something
+        local me = press and safe(function() return dnLocalPC().Pawn end, nil)
+        for i, e in ipairs(l) do
+            local st = BD.LAB.get(e)
+            if dnValid(me) and last[i] and st ~= last[i] and st ~= 0 then
+                bdForward(me, me.BP_JigMultiplayer, { A = BD.LAB.TAG, B = i, C = st, D = #l })
+                BD.LAB.fw = (BD.LAB.fw or 0) + 1
+                if BD.LAB.fw <= 20 then log(("LAB: told the host %s %d is now %d"):format(className(e.a), i, st)) end
+            end
+            last[i] = st
+        end
+        return
+    end
+    local all = now - BD.LAB.sentAt > 10
+    if all then BD.LAB.sentAt = now end
+    for c = 0, (#l - 1) // 7 do
+        local v = 0
+        for j = 1, 7 do local e = l[c * 7 + j]; if e then v = v | (BD.LAB.get(e) << (2 * (j - 1))) end end
+        if all or last[c] ~= v then
+            last[c] = v
+            for _, e in pairs(PK.idx) do
+                if dnValid(e.p) then pcall(function() e.p:Client_UpdateOxygenUI(PK.OXY - (BD.LAB.K * 1000000 + c * 16384 + v)) end) end
+            end
+        end
+    end
+end
+-- joiner
+BD.LAB.told = function(v)
+    if BD.LAB.mine and os.clock() < BD.LAB.mine + 1 then return end   -- mine are on their way to the host
+    BD.LAB.find()
+    local c, n = v // 16384, 0
+    for j = 1, 7 do
+        local e = BD.LAB.list[c * 7 + j]
+        if e and BD.LAB.set(e, (v >> (2 * (j - 1))) & 3) then n = n + 1; BD.LAB.last[c * 7 + j] = BD.LAB.get(e) end
+    end
+    if n > 0 and (BD.LAB.rxN or 0) < 20 then BD.LAB.rxN = (BD.LAB.rxN or 0) + 1; log(("LAB: %d light(s) or box(es) set like the host's"):format(n)) end
+end
+BD.LAB.fromJoiner = function(u)
+    BD.LAB.find()
+    if u.D ~= #BD.LAB.list then log(("LAB: a joiner's laboratory list has %d, mine %d"):format(u.D, #BD.LAB.list)); return end
+    local e = BD.LAB.list[u.B]
+    local ok = e and BD.LAB.set(e, u.C & 3)
+    log(("LAB: a joiner switched %s %d to %d -> %s"):format(e and className(e.a) or "?", u.B, u.C, tostring(ok)))
+end
+gameLoop(250, function()
+    if not worldSettled() then return end
+    local ok, e = pcall(BD.LAB.tick)
+    if not ok and not BD.LAB.err then BD.LAB.err = true; log("LAB: " .. tostring(e):sub(1, 200)) end
+end)
 -- Sleeping together. A sleeping bag's F runs BedComponent.GoToBed on the
 -- presser's machine only, which shows SleepingUI (Sleep / Don't sleep); Sleep
 -- fast-forwards that machine's sky to the wake time (6:30) in ~2 s, then the
@@ -8799,6 +9213,8 @@ PK.hook = function()
         if k == BD.PF.K then pcall(BD.PF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == BD.INF.K then pcall(BD.INF.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == PK.HIDK then PK.hostId, PK.hostIdAt = math.floor(n - k * 1000000 + 0.5), os.clock() end
+        if k == BD.NV.K then pcall(BD.NV.told, me, math.floor(n - k * 1000000 + 0.5)) end
+        if k == BD.LAB.K then pcall(BD.LAB.told, math.floor(n - k * 1000000 + 0.5)) end
         if k == BD.VK then
             local ok, err = pcall(BD.vehHear, me, math.floor(n - k * 1000000 + 0.5))
             if not ok and not BD.vh.hearErr then BD.vh.hearErr = true; log("VH: " .. tostring(err):sub(1, 150)) end
@@ -11021,8 +11437,11 @@ do
             z.before = safe(function() return cp["Hunger&ThirstComponent"].CurrentThirst end, -1)
             alog("WELL: joiner thirst set to " .. tostring(z.before) .. " - joiner drinks next")
             fwrite("sdmp_phase.txt", "well1")
-        elseif z.t == 20 then
+        elseif z.t >= 20 and z.t <= 60 then
+            -- a slow PC gets the joiner in late: look each second, give up at 60
             local after = safe(function() return cp["Hunger&ThirstComponent"].CurrentThirst end, -1)
+            if not (type(after) == "number" and after > (z.before or 0) + 5) and z.t < 60 then return end
+            z.t = 1000
             alog(("WELL RESULT: joiner thirst %s -> %s (server) -> %s"):format(tostring(z.before), tostring(after),
                 (type(after) == "number" and after > (z.before or 0) + 5) and "PASS" or "FAIL"))
             fwrite("sdmp_done.txt", "1")
@@ -11381,7 +11800,6 @@ do
     end
     A.wellClient = function()
         if A.wc1 or not (fread("sdmp_phase.txt") or ""):find("well1") then return end
-        A.wc1 = true
         local me = myPawn()
         local best, bd = nil, 1e18
         local ml = safe(function() return me:K2_GetActorLocation() end, nil)
@@ -11392,7 +11810,13 @@ do
                 if d < bd then best, bd = w, d end
             end
         end
-        if not best then alog("WELL(client): no well near me"); return end
+        -- the place around a joiner who just got in may still be loading
+        if not best or bd > 600 * 600 then
+            A.wcN = (A.wcN or 0) + 1
+            if A.wcN == 1 or A.wcN == 30 then alog("WELL(client): no well near me yet") end
+            return
+        end
+        A.wc1 = true
         -- what pressing E on "Drink" does (Option2 since the 2026-11 update; Option1 does nothing for thirst)
         local ok, err = pcall(function() best:OnExecuteInteract(me, { TagName = FName("Jig.InteractOptions.Option2") }) end)
         alog(("WELL(client): drink at well %.0f away -> %s %s"):format(math.sqrt(bd), tostring(ok), tostring(err or ""):sub(1, 100)))

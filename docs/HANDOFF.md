@@ -1916,3 +1916,32 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   host's car yet, the paint line is missing, so the script used its own hidden copy) and passed on
   a rerun.
 - 0.1.26-beta released 2026-12-27 on Nexus and Discord (zip md5 bc9853102ae3086f72a2847ed383b652).
+
+## 0.1.27 work: ShariDC and HoldShiftMike's second session, still on 0.1.25 (2026-12-27)
+
+- **Gas can / repair kit on a car:** the joiner's own game filled its copy only. `BD.vehTopUp`: the
+  host does it (half the tank / half the health) when the joiner's can or kit is used up. Two games:
+  100 -> 600 of 1000 and 20 -> 70 of 100, kept on both.
+- **Crates empty for the joiner:** the joiner's game spawned its own always-empty copies of 42
+  containers (supply crates, hidden caches, briefcases, lab boxes) on top of the host's.
+  `BD.crateSweep` removes them (only ones this machine owns, seen twice, no inventory open). All 17
+  supply crates and every cache and briefcase with loot showed the host's exact count.
+- **Notes about the other player (bleeding, broken leg, radiation):** each game rolls them for both
+  bodies. `BD.ON` takes a note about someone else off the screen. Same test with the check off: the
+  note is there.
+- **Lasers at the viewer's crosshair:** the attachment traces from the local camera. `BD.LZ` ends
+  another player's beam where that player aims. Tested with a laser on the other player's body, not
+  by eye on a gun in hand. 6000 traces, no crash (reading `hit.HitObjectHandle` on a miss does crash
+  the game: don't).
+- **Lab lights:** switches, stairwell lights, circuit boxes and their doors were each game's own.
+  `BD.LAB` sends the host's state (68 things, 2 bits each) and the joiner's presses. Both directions.
+- **Night vision, joiner:** the battery check reads MainJigContainers, which only the host has.
+  `BD.NV`: the host finds helmet -> goggles -> battery, drains it and sends the %. On, off, drain,
+  empty. (Out structs of BP functions arrive as fields of the table itself: `o.A`, not `o.Value.A`.)
+- **No gunpowder from 900 rounds, host:** the game's own. The 75% is rolled once per stack (stacks
+  hold 1000), then one powder per round. 900 rounds at a real bench gave 900 and 900.
+- **Skill points after a death:** 32 before, 32 after, level 20 -> 19 (the game's rule).
+- Suite (2026-12-27 evening): 14 of 15. `well` failed because the test checked at a fixed time and
+  the joiner was in 1 s too late. Joining took 20-29 s that evening, against 14-19 s in the
+  afternoon; the old version was as slow in the same hour (two other test processes used ~40% of
+  the CPU). The test now waits for the joiner and the well; passed twice.
