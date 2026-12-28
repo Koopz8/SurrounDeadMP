@@ -1930,8 +1930,8 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   bodies. `BD.ON` takes a note about someone else off the screen. Same test with the check off: the
   note is there.
 - **Lasers at the viewer's crosshair:** the attachment traces from the local camera. `BD.LZ` ends
-  another player's beam where that player aims. Tested with a laser on the other player's body, not
-  by eye on a gun in hand. 6000 traces, no crash (reading `hit.HitObjectHandle` on a miss does crash
+  another player's beam where that player aims. Seen on real guns: the host's
+  combo and the joiner's small laser, each from the other screen, aiming. 6000 traces, no crash (reading `hit.HitObjectHandle` on a miss does crash
   the game: don't).
 - **Lab lights:** switches, stairwell lights, circuit boxes and their doors were each game's own.
   `BD.LAB` sends the host's state (68 things, 2 bits each) and the joiner's presses. Both directions.
