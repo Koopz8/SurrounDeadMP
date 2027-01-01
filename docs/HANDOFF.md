@@ -2076,6 +2076,9 @@ Logs are in both players' reports; the joiner's clock is one hour ahead of the h
   lookups: research/stage/tools/fr.lua (wraps StaticFindObject/FindAllOf, lists frames over 60 ms), base.lua places parts.
 - ShariDC (joiner): the Journal info page says 1 day survived and 0 zombies killed; skill points work.
 
+**0.1.30-beta released 2027-01-01** (Nexus + Discord, Mason's go for this version): only the 0.1.29 stutter fix.
+Build, pick and door passed; the other 12 tests haven't run on it yet.
+
 ### Plan for the next game slot (after 0.1.30, notes from logs and code only)
 - Full 15 tests on 0.1.30 first.
 - Black market crate: joiner's item count went 128 -> 129 -> 130 over 4 crates + 1 stack of logs, which fits "crate
