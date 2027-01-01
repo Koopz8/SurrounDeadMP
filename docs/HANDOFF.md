@@ -2142,3 +2142,5 @@ clicks: main menu up after a key press, host still running. **Not tested:** F8 a
 what joiners see when the HOST quits to the menu (the same game code, so the host may stay listening). The host's log repeats "joiner pawnless:
 ServerRestartPlayer" for a while after a joiner leaves (also in Mike's log): see if it should stop.
 inp.ps1: `click` ignores its position, use `move:x,y;click`.
+- **All 15 tests pass on 80194c0** (suite-20270101-145336, 2:54-3:28 PM Pacific): laptop, filter, bag spot and quit fixes included, so they
+  break nothing those tests cover. The suite doesn't test those fixes themselves. Mason OK'd full suites for this and later versions.
