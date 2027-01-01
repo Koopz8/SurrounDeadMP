@@ -10484,8 +10484,8 @@ BD.VW.tick = function()
             local l, was = v:K2_GetActorLocation(), BD.VW.cars[k]
             local c = { cls = className(v), X = l.X, Y = l.Y, Z = l.Z, items = was and was.items or 0 }
             if near(l) < 150 or not was then
-                c.items = 0
-                for _ in pairs(BD.PJ.contents(v) or {}) do c.items = c.items + 1 end
+                -- only the number: reading every item of full cars at a base, every 5 s, is slow
+                c.items = math.max(0, (BD.PJ.itemCount(v)))
             end
             now[k] = c
             if was then

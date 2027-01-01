@@ -2122,3 +2122,8 @@ Not clear yet whether they see a freeze. What the host does at about that pace:
 Next: time `PJ.save` with ~150 items and run fr.lua with a few hundred parts; lower its 60 ms limit to 25.
 - Mike, 2:52 PM: capped at 144 fps, drops to ~20 "for the tiniest fraction of a second" = one ~50 ms frame, every 10-12 s. Checking
   whether it also happens away from the base. Measure with research/stage/tools/jobs.lua (frames over 20 ms + which mod job ran; not run yet).
+- Mike, 2:57 PM: away from the base it's completely stable, joiner still in the game. So not `WS.hostSend` (same everywhere); `PJ.save` only
+  if bags changed just at the base. New suspect: `BD.VW.tick` read every item of every vehicle within 150 m of a player every 5 s (full cars
+  parked at the base). Now it only asks for the number (untested, effect not measured). `BD.PU.kids` walks every base part, but at any
+  distance as long as the parts are loaded. Or the game itself. ShariDC (joiner): fps "all over", uncapped; may be the joiner hitch, unknown.
+- Measure on the host with jobs.lua: base with a few hundred parts + 2 cars with ~100 items, near it and 300 m away, `new` and 0.1.30.
