@@ -2109,3 +2109,14 @@ How the item menu works: `JigContextMenuComp` (OpenLootBox, ScanLaptop) and `Jig
   `PJ.asset` needs the full `...DA_X.DA_X` path: the short one returns the package, and that gives a broken item.
 - Journal page: the days counter is bound through the game mode (`Event_BindDaysSurvived`), which a joiner doesn't have. Read
   `JournalUI` in a running game next.
+
+### Mike on 0.1.30: "seems like 10-12 seconds" (2027-01-01 2:50 PM Discord time), from code and logs only, NOT measured
+Not clear yet whether they see a freeze. What the host does at about that pace:
+- Base check (`BD.PU.kids`): still every ~5 s with a joiner in, never alone. No failed lookups any more, each kind of part once.
+- `WS.hostSend` (truck spot, generators): every 10 to 12 s exactly (10 s limit on a 2 s timer). Four lookups of 0.4-3 ms, not base size.
+- `QP.save` every 10 s: writes only when a quest changed.
+- `PJ.save` (joiner's things): every 30 s, and from 5 s on whenever their item count changed. Writes the whole bag to disk on the game
+  thread, heavier with more items (Shari ~130-196, my test joiner next to none). NOT covered by the 0.1.30 measurement. Main suspect.
+- The 0.1.30 measurement: two 31 s runs on the host, worst frame 49 and 41 ms, 14 parts only.
+- The 9.2 s hitch was on the joiner's game. No common cause found.
+Next: time `PJ.save` with ~150 items and run fr.lua with a few hundred parts; lower its 60 ms limit to 25.
