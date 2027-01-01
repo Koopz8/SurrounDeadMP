@@ -4489,6 +4489,7 @@ end
 local PAK = { t = 0, n = 0, m = 0 }
 local function pressAnyKeySweep()
     PAK.t = PAK.t + 1
+    if CS.leaving then return end   -- this menu is meant to be there
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
@@ -15362,6 +15363,7 @@ do
             buildUI()
             if A.play then
                 alog("joined - playing")
+                pcall(A.LN.quitHook)
                 if A.LN.saveIp then fwrite("sdmp_last_ip.txt", A.LN.saveIp .. "\n"); A.LN.saveIp = nil end
                 pcall(CS.clearPressAnyKey)
                 gameDelay(3000, function() pcall(CS.clearPressAnyKey) end)
@@ -15889,6 +15891,7 @@ do
         end
         A.role, A.play, A.auto, A.quit, A.test = role, true, false, false, nil
         A.joinAddr = addr
+        CS.leaving = nil
         if role == "host" then
             A.useSteam = (A.cfg.connection or "ip"):lower() == "steam"
             if A.useSteam and not A.steamUp() then
@@ -16092,6 +16095,36 @@ do
             LN.say("Couldn't join " .. addr .. ". Check that your friend is in their game, that the IP is right, and that UDP port 7777 is open on their side", 14.0)
             return true
         end)
+    end
+    -- Joiner: "Quit to main menu". The game doesn't leave the session for that: it
+    -- clears the world and loads its menu into it. A joiner was still connected, so
+    -- the menu looked like the leftover one from joining and was taken down again:
+    -- back in a half-built game with no way out (ShariDC). Leave for real, and don't
+    -- join again by ourselves. The pause screen's class only loads when it first opens.
+    LN.quitHook = function()
+        local H = "/Game/Blueprints/HUD_Game.HUD_Game_C:Client_PauseGame"
+        local P = "/Game/UI/Menus/PauseScreen/PauseScreen.PauseScreen_C:BndEvt__PauseScreen_QuitToMainMenuYesButton_K2Node_ComponentBoundEvent_5_ButtonPressed__DelegateSignature"
+        local function left()
+            if A.role ~= "client" or not A.looping or dnIsHost() then return end
+            CS.leaving = true
+            A.step, A.rejoin = "dead", nil   -- stops the loop, F8 works again
+            alog("quit to the main menu - leaving the host's game")
+            console("open PersistentLevel")
+        end
+        local f = StaticFindObject(H)
+        if not dnValid(f) or LN.quitH == f:GetAddress() then return end
+        local ok = pcall(RegisterHook, H, function()
+            gameDelay(50, function()
+                if A.role ~= "client" or not A.looping then return end
+                local y = StaticFindObject(P)
+                if not dnValid(y) or LN.quitY == y:GetAddress() then return end
+                local good = pcall(RegisterHook, P, left)
+                if good then LN.quitY = y:GetAddress() end
+                log("UI: quit to main menu hook -> " .. tostring(good))
+            end)
+        end)
+        if ok then LN.quitH = f:GetAddress() end
+        log("UI: pause screen hook -> " .. tostring(ok))
     end
     RegisterConsoleCommandHandler("sdmp_host", function()
         ExecuteInGameThread(function() startPlay("host", nil) end)

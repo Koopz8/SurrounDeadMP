@@ -2131,3 +2131,14 @@ Next: time `PJ.save` with ~150 items and run fr.lua with a few hundred parts; lo
   `PJ.save` and `BD.VW.tick` (they usually drive a loaded Humvee) are all open again. Measure all three; being near the base is not the test.
 - Mike, 3:01 PM: one vehicle, near when it dips, 6 items in it. So reading items in vehicles isn't the cause (the lighter check can stay).
   Left: `WS.hostSend`, `PJ.save`, or the game itself. Open: does it dip without the joiner? ShariDC's uneven fps doesn't bother them: low priority.
+- Mike confirmed (3:05 PM): no dips at all once ShariDC had left. So it's work that only runs on the host with a joiner in.
+
+### Joiner locked up on "Quit to main menu" (ShariDC on 0.1.30, 2027-01-01) - cause found, fixed after 0.1.30
+The game's `PauseScreen` quit doesn't leave the session: it destroys all actors and has the game instance load the MainMenu level into the
+same world. A joiner stayed connected, `pressAnyKeySweep` took the menu for the leftover one from joining, removed it, and the HUD was made again.
+Recreated with 0.1.30's code: same log lines. Fix `LN.quitHook`: hooks the "Yes" button once the pause screen has opened (its class isn't
+loaded before), stops the join loop (else it joins again after 5 s) and runs `open PersistentLevel`. Tested with real Escape and mouse
+clicks: main menu up after a key press, host still running. **Not tested:** F8 again after it, the joiner's things after joining again, and
+what joiners see when the HOST quits to the menu (the same game code, so the host may stay listening). The host's log repeats "joiner pawnless:
+ServerRestartPlayer" for a while after a joiner leaves (also in Mike's log): see if it should stop.
+inp.ps1: `click` ignores its position, use `move:x,y;click`.
