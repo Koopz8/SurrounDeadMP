@@ -2127,3 +2127,5 @@ Next: time `PJ.save` with ~150 items and run fr.lua with a few hundred parts; lo
   parked at the base). Now it only asks for the number (untested, effect not measured). `BD.PU.kids` walks every base part, but at any
   distance as long as the parts are loaded. Or the game itself. ShariDC (joiner): fps "all over", uncapped; may be the joiner hitch, unknown.
 - Measure on the host with jobs.lua: base with a few hundred parts + 2 cars with ~100 items, near it and 300 m away, `new` and 0.1.30.
+- **Mike took that back at 2:58 PM: the dip also happens away from the base.** So the base alone isn't it, and `WS.hostSend` (fits 10-12 s best),
+  `PJ.save` and `BD.VW.tick` (they usually drive a loaded Humvee) are all open again. Measure all three; being near the base is not the test.
