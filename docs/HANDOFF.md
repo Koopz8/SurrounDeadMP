@@ -2092,3 +2092,20 @@ Build, pick and door passed; the other 12 tests haven't run on it yet.
 - Journal page (days, kills): find where the widget reads them; the joiner's own numbers stay at the start values.
 - Joiner hitch of 60-100 ms every 9.2 s, 0.1.28 too: not StaticFindObject/FindAllOf (fr.lua). Time the mod's own
   timers, and try `collectgarbage("count")` around it.
+
+### 2026 -> 2027-01-01 evening: causes found, fixes written, NOT TESTED yet (after 0.1.30)
+How the item menu works: `JigContextMenuComp` (OpenLootBox, ScanLaptop) and `JigItemOverItemComp` (drag one item on another).
+- **Laptop** (`BD.LS`): `ContextScanLaptop` fires `RandomEvent` of this machine's own `BP_BountyQuestManager_C` and uses the
+  laptop up. Now the joiner tells the host, which calls `CallRandomEvent()`. Cause from the code, not recreated.
+- **Filter %** (`BD.RP`): `RefillRadFilter` goes through `ServerFunc_UpdateDurabilityByUID`, which the mod only passed on
+  after a repair kit lookup. Now also after `GetValid` (drag on). Cause from the code, not recreated.
+- **Crates**: crates are `DA_Tier1/2/3LootBox`, they stack. 13 opened as joiner: 11 fine, 2 with no room fell on the ground near the
+  joiner while the log said "added" (`PJ.gave` now says which). Shari's loss is NOT recreated. Their log: `BD.IW` asked 4 times for the
+  katana, so its spot was taken on the joiner's screen; still gone after a rejoin, so probably two items on one spot on the host.
+  `BD.BS` looks for that after a joiner's load and on the 3rd ask, and moves the item (or drops it at their feet).
+  What puts two items on one spot is unknown: the new "BS:" log lines in a player's log should show it.
+- To test: force an overlap (host: move marks away, then add), load a save with one, crate with a full bag, laptop, tablet on a worn
+  filter. Test scripts: research/stage/tools cr_*.lua, occ.lua (host: spots vs items), occj.lua, give_t3.lua.
+  `PJ.asset` needs the full `...DA_X.DA_X` path: the short one returns the package, and that gives a broken item.
+- Journal page: the days counter is bound through the game mode (`Event_BindDaysSurvived`), which a joiner doesn't have. Read
+  `JournalUI` in a running game next.

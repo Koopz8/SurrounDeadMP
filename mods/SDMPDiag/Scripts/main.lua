@@ -5356,6 +5356,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.RP.TAG then gameDelay(1, function() local ok, e = pcall(BD.RP.rx, who, u); if not ok then log("RP: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SC.TAG then gameDelay(1, function() local ok, e = pcall(BD.SC.rx, who, u); if not ok then log("SC: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.LT.TAG then pcall(BD.LT.told, who, u); return end
+    if u.A == BD.LS.TAG then gameDelay(50, function() pcall(BD.LS.rx) end); return end
     if u.A == BD.IW.TAG then gameDelay(1, function() local ok, e = pcall(BD.IW.rx, who, u); if not ok then log("IW: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.CR.TAG then gameDelay(50, function() local ok, e = pcall(BD.CR.redo, who); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.CR.TAB then gameDelay(1, function() local ok, e = pcall(BD.CR.rx, who, u); if not ok then log("CR: " .. tostring(e):sub(1, 200)) end end); return end
@@ -6071,6 +6072,11 @@ BD.RP.hook = function()
             if (n:find("Repair") or n:find("Cleaning")) and mine(ctx) then BD.RP.at = os.clock() end
         end)
     end)
+    -- dropping one item on another (charcoal tablet on a filter, a kit on a gun)
+    -- asks GetValid first, then sets the condition the same way
+    local c = pcall(RegisterHook, "/Game/JigSInventory/Jigsaw/Widgets/ItemOverItem/JigItemOverItemComp.JigItemOverItemComp_C:GetValid", function()
+        if not dnIsHost() then BD.RP.at = os.clock() end
+    end)
     local b, e2 = pcall(RegisterHook, BD_JIG .. "ServerFunc_UpdateDurabilityByUID", function(ctx, uid, dur, done)
         if dnIsHost() or os.clock() - BD.RP.at > 0.25 then return end
         local ok, e = pcall(function()
@@ -6084,7 +6090,7 @@ BD.RP.hook = function()
         end)
         if not ok then log("RP: " .. tostring(e):sub(1, 200)) end
     end)
-    log("RP: repair hooks -> " .. tostring(a) .. "/" .. tostring(b) .. " " .. tostring(e1 or ""):sub(1, 80) .. tostring(e2 or ""):sub(1, 80))
+    log("RP: repair hooks -> " .. tostring(a) .. "/" .. tostring(b) .. "/" .. tostring(c) .. " " .. tostring(e1 or ""):sub(1, 80) .. tostring(e2 or ""):sub(1, 80))
 end
 BD.RP.rx = function(who, u)
     local jig = who.BP_JigMultiplayer
@@ -6101,6 +6107,25 @@ BD.RP.rx = function(who, u)
         end
     end
     log("RP: the joiner's item isn't in their inventory here")
+end
+-- Scanning a laptop. It tells this machine's own bounty manager to start a quest,
+-- and quests only start on the host: a joiner's laptop was used up for nothing.
+BD.LS = { TAG = 0x53444C53, tries = 0 }
+BD.LS.hook = function()
+    if BD.LS.on or BD.LS.tries >= 5 then return end
+    BD.LS.tries = BD.LS.tries + 1
+    BD.LS.on = pcall(RegisterHook, "/Game/JigSInventory/Jigsaw/Widgets/JContextMenu/JigContextMenuComp.JigContextMenuComp_C:ContextScanLaptop", function()
+        if dnIsHost() then return end
+        -- without a manager here the game keeps the laptop
+        local me = safe(function() return dnLocalPC().Pawn end, nil)
+        if not dnValid(me) or not dnValid(safe(function() return FindFirstOf("BP_BountyQuestManager_C") end, nil)) then return end
+        log("LS: scanned a laptop, asked the host to start its quest -> " .. tostring(bdForward(me, me.BP_JigMultiplayer, { A = BD.LS.TAG, B = 0, C = 0, D = 0 })))
+    end)
+    if BD.LS.on or BD.LS.tries == 5 then log("LS: laptop hook -> " .. tostring(BD.LS.on)) end
+end
+BD.LS.rx = function()
+    local m = safe(function() return FindFirstOf("BP_BountyQuestManager_C") end, nil)
+    log("LS: a joiner scanned a laptop, started a quest -> " .. tostring(dnValid(m) and pcall(function() m:CallRandomEvent() end)))
 end
 -- Binoculars. The key asks what's in the binocular slot, from a list only the
 -- host has. Answer for a joiner from their own inventory screen.
@@ -6134,7 +6159,7 @@ BD.addRx = function(who, u)
     BD.HV.asked = BD.HV.asked or {}
     BD.HV.asked[bdPath(da)] = os.clock()
     local got = BD.PJ.giveBack(who, { { da = da, n = n } })
-    log(("PJ: joiner made %s x%d -> %s"):format(bdPath(da):match("([%w_]+)$") or "?", n, got > 0 and "added" or "FAILED"))
+    log(("PJ: joiner made %s x%d -> %s"):format(bdPath(da):match("([%w_]+)$") or "?", n, got > 0 and BD.PJ.gave or "FAILED"))
 end
 -- Lockpicks, and other items the game counts or uses up by kind. It looks in
 -- MainJigContainers, which only the host has: a joiner's lockpick screen said 0
@@ -6438,7 +6463,7 @@ BD.gearTick = function()
         log("NPC: talk-over hook -> " .. tostring(ok))
     end
     BD.OWN.hook()
-    pcall(BD.NT.hook); pcall(BD.RP.hook); pcall(BD.BN.hook)
+    pcall(BD.NT.hook); pcall(BD.LS.hook); pcall(BD.RP.hook); pcall(BD.BN.hook)
     pcall(BD.placeTick)
     pcall(BD.moveTick)
     BD.twinN = (BD.twinN or 0) + 1
@@ -7996,8 +8021,127 @@ BD.IW.hook = function()
     local b = pcall(RegisterHook, BD_JIG .. "CLIENT_AddNewItem", function(_, info, _, comp) pcall(function() look(comp:get(), info) end) end)
     log(("IW: window hooks %s/%s"):format(tostring(a), tostring(b)))
 end
+-- host: Two items on one spot of a joiner's bag, or one on a spot their screen
+-- has something else on. The screen can only show one of them, and after they
+-- come back the other one is still missing. Move it to a free spot; without one,
+-- put it on the ground at their feet.
+BD.BS = { COL = "Columns_4_1D84448048078D988999ABA138CE1809", ROW = "Rows_6_78B4BC5B449017D63758E79844375AE9",
+    CID = "ReplicationUID_23_EB27D09649B6E02591DCA98708B06332", AT = "SlotIndex_6_8ED1F34A4AF1D565616883B80192E3DD",
+    ROT = "Rotated_9_3CFE5D9342A81FB1FF17DEB7B491CE56", INF = "ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7",
+    VEC = "ItemVec_13_4DB12E4E4F80730BD25ACFA6FA51AD0A", DA = "ItemID_28_01CA27D84AF7D1014D9E2E83894C1848",
+    N = "Count_8_DD79AF2A46126A338C8DCCB4616D91CD" }
+-- the bags with a grid (slots for one item have -1 columns)
+BD.BS.read = function(jig)
+    local S, out = BD.BS, {}
+    local mc = jig.MainJigContainers
+    for i = 1, #mc do
+        local w, h = mc[i][S.COL], mc[i][S.ROW]
+        if w > 0 and h > 0 then
+            local c = { id = bdGuid(mc[i][S.CID]), w = w, h = h, items = {} }
+            local its = mc[i][BD.IW.IT]
+            for k = 1, #its do
+                local it = its[k]
+                local inf = it[S.INF]
+                local da, v = inf[S.DA], inf[S.VEC]
+                c.items[k] = { g = bdGuid(it[BD.IW.ID]), at = it[S.AT], rot = it[S.ROT] == true, x = math.floor(v.X), y = math.floor(v.Y),
+                    n = math.max(1, inf[S.N]), name = dnValid(da) and bdPath(da):match("([%w_]+)$") or "?" }
+            end
+            out[#out + 1] = c
+        end
+    end
+    return out
+end
+-- the squares an item covers, nil when it sticks out
+BD.BS.cells = function(c, at, x, y, rot)
+    if rot then x, y = y, x end
+    local cx, cy = at % c.w, at // c.w
+    if at < 0 or x < 1 or y < 1 or cx + x > c.w or cy + y > c.h then return nil end
+    local t = {}
+    for b = 0, y - 1 do for a = 0, x - 1 do t[#t + 1] = at + a + b * c.w end end
+    return t
+end
+BD.BS.same = function(a, b) return a and b and a.A == b.A and a.B == b.B and a.C == b.C end
+BD.BS.where = function(jig, g)
+    for _, c in ipairs(BD.BS.read(jig)) do
+        for _, it in ipairs(c.items) do if BD.BS.same(it.g, g) then return it, c end end
+    end
+end
+-- bad: an item their screen refused. Returns the items to send again.
+BD.BS.fix = function(who, bad)
+    local S, jig, again = BD.BS, who.BP_JigMultiplayer, {}
+    local function move(c, it, at, rot) return pcall(function() jig:SERVER_SameContainer_MoveToIndex(jig, it.g, c.id, at, rot, 0) end) end
+    for _, c in ipairs(S.read(jig)) do
+        local used, todo = {}, {}
+        for _, it in ipairs(c.items) do
+            local cells, hit = S.cells(c, it.at, it.x, it.y, it.rot), nil
+            for _, q in ipairs(cells or {}) do hit = hit or used[q] end
+            if hit or S.same(it.g, bad) then
+                todo[#todo + 1] = { it = it, on = hit }
+                -- their screen has something there that we don't know of
+                if not hit then for _, q in ipairs(cells or {}) do used[q] = { ghost = true } end end
+            else
+                for _, q in ipairs(cells or {}) do used[q] = it end
+            end
+        end
+        for _, m in ipairs(todo) do
+            local it, done, tried = m.it, nil, 0
+            for _, rot in ipairs(it.x == it.y and { it.rot } or { it.rot, not it.rot }) do
+                for at = 0, c.w * c.h - 1 do
+                    local cells = not done and tried < 6 and S.cells(c, at, it.x, it.y, rot)
+                    for _, q in ipairs(cells or {}) do if used[q] then cells = nil; break end end
+                    if cells then
+                        tried = tried + 1
+                        move(c, it, at, rot)
+                        local now, nc = S.where(jig, it.g)
+                        if now and now.at == at and now.rot == rot and S.same(nc.id, c.id) then
+                            done = at
+                            for _, q in ipairs(cells) do used[q] = it end
+                        end
+                    end
+                end
+            end
+            local what = m.on and ("was on the same spot as " .. tostring(m.on.name)) or "was on a spot their screen has taken"
+            if done then
+                again[#again + 1] = it.g
+                log(("BS: a joiner's %s x%d %s (%d), moved it to %d"):format(it.name, it.n, what, it.at, done))
+            else
+                local ok = pcall(function() jig:SERVER_RequestDropItem(it.g, it.n, jig) end)
+                log(("BS: a joiner's %s x%d %s (%d) and there's no room, put it at their feet -> %s"):format(it.name, it.n, what, it.at, tostring(ok)))
+            end
+            -- moving it off freed the squares of the one that stays: take them again
+            if m.on and not m.on.ghost then
+                move(c, m.on, m.on.at, m.on.rot)
+                again[#again + 1] = m.on.g
+            end
+        end
+    end
+    return again
+end
+-- host, once their things are loaded: also brings back what older versions lost sight of
+BD.BS.check = function(who)
+    for _, g in ipairs(BD.BS.fix(who)) do BD.IW.rx(who, { B = g.A, C = g.B, D = g.C, moved = true }) end
+end
 -- host: send it again, then what is inside it
 BD.IW.rx = function(who, u)
+    if not u.moved then
+        -- sending it again didn't help the first time: look at the spot itself
+        local k, now = u.B .. "," .. u.C .. "," .. u.D, os.clock()
+        local a = BD.IW.askedBy and BD.IW.askedBy[k]
+        if not a or now - a.t > 30 then
+            BD.IW.askedBy = BD.IW.askedBy or {}
+            for q, v in pairs(BD.IW.askedBy) do if now - v.t > 30 then BD.IW.askedBy[q] = nil end end
+            a = { t = now, n = 0 }
+            BD.IW.askedBy[k] = a
+        end
+        a.n = a.n + 1
+        if a.n >= 3 then
+            local good, e = pcall(BD.BS.fix, who, { A = u.B, B = u.C, C = u.D })
+            if not good then log("BS: " .. tostring(e):sub(1, 200)) end
+            for _, g in ipairs(good and e or {}) do
+                if g.A ~= u.B or g.B ~= u.C then BD.IW.rx(who, { B = g.A, C = g.B, D = g.C, moved = true }) end
+            end
+        end
+    end
     local pj, l = who.BP_JigMultiplayer, who:K2_GetActorLocation()
     if not BD.IW.IN then
         pj:GetClass():ForEachProperty(function(q)
@@ -8038,7 +8182,7 @@ BD.IW.rx = function(who, u)
             local its = mc[i][BD.IW.IT]
             for k = 1, #its do
                 if same(bdGuid(its[k][BD.IW.ID]), want) then
-                    if j:GetAddress() ~= pj:GetAddress() then pj:CLIENT_ItemRemoved(bdGuid(its[k][BD.IW.ID]), pj, true) end
+                    if u.moved or j:GetAddress() ~= pj:GetAddress() then pj:CLIENT_ItemRemoved(bdGuid(its[k][BD.IW.ID]), pj, true) end
                     send(j, its[k], 0)
                     BD.IW.tx = BD.IW.tx + 1
                     if BD.IW.tx <= 20 then log(("IW: sent a joiner an item their window missed (%d with what's inside)"):format(sent)) end
@@ -11175,7 +11319,15 @@ PJ.giveBack = function(p, list)
     local jig = safe(function() return p.BP_JigMultiplayer end, nil)
     local got = 0
     for _, it in ipairs(list) do
-        if dnValid(jig) and dnValid(it.da) and pcall(function() jig:AddNewItemSomewhere(it.da, it.n, nil, 0, true, FName("None"), {}, {}, {}, {}) end) then got = got + 1 end
+        local o = { {}, {}, {}, {} }
+        PJ.gave = "not added"
+        if dnValid(jig) and dnValid(it.da) and pcall(function() jig:AddNewItemSomewhere(it.da, it.n, nil, 0, true, FName("None"), o[1], o[2], o[3], o[4]) end) then
+            got = got + 1
+            -- what the game says it did: no room puts it on the ground at their feet
+            for _, t in ipairs(o) do
+                if t["Added"] == true then PJ.gave = "added" elseif t["Dropped?"] == true then PJ.gave = "no room, on the ground" end
+            end
+        end
     end
     return got
 end
@@ -11286,6 +11438,11 @@ PJ.hostTick = function()
                     PJ.backup(id, have >= (st.want or 0) / 2 and "as they joined" or "the load came up short")
                     st.readyAt, st.ready = nil, true
                     PJ.anyReady = true
+                    gameDelay(3000, function()
+                        if not dnValid(p) then return end
+                        local good, e = pcall(BD.BS.check, p)
+                        if not good then log("BS: " .. tostring(e):sub(1, 200)) end
+                    end)
                     local kept = st.itemsOnly; st.itemsOnly = nil
                     log(("PJ: %s now has %d items (save had %s), health %s"):format(id, have, tostring(st.want), tostring(dnHealth(p))))
                     if have > 1 then pcall(dnNotify, kept and "You kept your things" or "Welcome back - your things were restored", p) end
