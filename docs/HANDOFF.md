@@ -1991,7 +1991,7 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
 - 0.1.28-beta released 2026-12-28 on Nexus and Discord (zip md5 c9538e27b872125e424aeb2bcb15eb6a, 0.1.27 archived).
   The Radmin VPN tip was added to the Nexus page (Playing section) at the same time.
 
-## 0.1.29 work (2027-01-01, not released)
+## 0.1.29-beta (released 2027-01-01 on Nexus and Discord)
 
 Reports on 0.1.28-beta from Alpha47400, ShariDC (joiner) and Mekutama (host).
 
@@ -2048,3 +2048,17 @@ needs its own `USERNAME` (the player id is made of PC and user name) and its own
   1 or 0`), on top of the joiner there; on the third player's screen the host sits in the driver seat.
 - Not tried: two joiners in one crate, trading, quests to the end, two joiners hitting the same tree
   or car, one leaving while others play, long sessions, real internet.
+
+## Reported on 0.1.28 by ShariDC (joiner) and HoldShiftMike (host), 2027-01-01
+
+Logs are in both players' reports; the joiner's clock is one hour ahead of the host's.
+- Already in 0.1.29: the host hears the joiner's Geiger counter (`BD.GC`); a sleeping bag the joiner
+  picks up goes to the host (`BD.PU.kids`).
+- **New: bought black market crates.** Joiner opened 4. Host logged "added" for all four items and saved
+  more items, but for the katana `BD.IW` asked 4 times (its limit) and it still wasn't on the joiner's
+  screen. The same for a `DA_Can` at 14:14. So the item is in the bag on the host and missing on screen.
+- Not in the logs, recreate: laptop gives the joiner no quest and is removed; classified crate shows a
+  Horde Beacon the joiner can't take, then the host opens it and gets a gun; filter % on a worn mask
+  doesn't change after a charcoal tablet; sleeping shows "survive the night" but time moves on (they
+  were never both in bed for more than a second in the logs).
+- Nexus page: Mason keeps the "AI Assisted" tag (2027-01-01). Don't change it.
