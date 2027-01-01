@@ -2075,3 +2075,17 @@ Logs are in both players' reports; the joiner's clock is one hour ahead of the h
   60 ms in 31 s. Now it reads the class's own function list, once per class, and only with a joiner in. To find such
   lookups: research/stage/tools/fr.lua (wraps StaticFindObject/FindAllOf, lists frames over 60 ms), base.lua places parts.
 - ShariDC (joiner): the Journal info page says 1 day survived and 0 zombies killed; skill points work.
+
+### Plan for the next game slot (after 0.1.30, notes from logs and code only)
+- Full 15 tests on 0.1.30 first.
+- Black market crate: joiner's item count went 128 -> 129 -> 130 over 4 crates + 1 stack of logs, which fits "crate
+  gone, item added" each time, so the items did get into the host's copy. They never showed up and were gone after a
+  rejoin. Check: fill the joiner's bags, open a crate, list position and size of each item in the host's
+  `MainJigContainers`; two on the same spot = the window drops one (and a load "deletes every item it can't place").
+- Laptop: used from the joiner's own bag. `CallRandomEvent` on `BP_LaptopEventManager` starts the quest and needs the
+  host. Hook what using it runs (functions of the item / `ConsumeItem`), and have the host run it. Don't let
+  the laptop be used up when no quest starts.
+- Classified crate belongs to `Quest_Bounty_ClassifiedContainer001` (was restored at Container_Start in that session).
+- Journal page (days, kills): find where the widget reads them; the joiner's own numbers stay at the start values.
+- Joiner hitch of 60-100 ms every 9.2 s, 0.1.28 too: not StaticFindObject/FindAllOf (fr.lua). Time the mod's own
+  timers, and try `collectgarbage("count")` around it.
