@@ -9188,7 +9188,10 @@ end
 SL.others = function()
     local t = {}
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
-        if dnValid(p) and safe(function() return p:IsLocallyControlled() end, true) == false then t[#t + 1] = p end
+        -- a joiner's dead body lies around for a while: it never goes to bed, so
+        -- nobody could sleep until it was gone
+        if dnValid(p) and safe(function() return p:IsLocallyControlled() end, true) == false
+           and safe(function() return p["PlayerDead?"] end, false) ~= true then t[#t + 1] = p end
     end
     return t
 end

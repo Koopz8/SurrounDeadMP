@@ -2032,3 +2032,17 @@ Reports on 0.1.28-beta from Alpha47400, ShariDC (joiner) and Mekutama (host).
   `ReceivePossessed` runs on the host and sets `GameOnly` input and no cursor for player 0. Came with
   every joiner respawn or join. `DN.menuMouse` gives mouse and keys back to the open pause menu,
   inventory, journal or sleep screen. Checked for the first two; a real Esc press closes the menu.
+- **Nobody could sleep after a joiner died** (two players too): `SL.others` counted the dead body,
+  which never goes to bed. Fixed, slept with a body lying there.
+
+## Three and four players (tried 2027-01-01, not part of 0.1.29)
+
+Three copies on the 9900K run fine (8 GB of VRAM); with four the CPU is at 99%. Another joiner on the same PC
+needs its own `USERNAME` (the player id is made of PC and user name) and its own log name.
+- Works with three: joining, seeing each other, own items and save, down / revived by the other
+  joiner / death and respawn, bodies on all three screens, sleeping (waits for all), quest party.
+- Four: all four get in with their things and the joiner I checked sees everyone. Nothing else was tried.
+- To fix: a host who gets in a car last is put on passenger seat 1 (`BD.vehSeats`: `want = driver and
+  1 or 0`), on top of the joiner there; on the third player's screen the host sits in the driver seat.
+- Not tried: two joiners in one crate, trading, quests to the end, two joiners hitting the same tree
+  or car, one leaving while others play, long sessions, real internet.
