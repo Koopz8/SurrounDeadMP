@@ -2027,3 +2027,8 @@ Reports on 0.1.28-beta from Alpha47400, ShariDC (joiner) and Mekutama (host).
 - **Open, rare:** the joiner crashed in the bunker test, 1 s after the host closed their game. Same
   stack as one crash on 2026-12-25 (loot test, mid-play): a property read from one of our loops, in
   UE4SS (+b0dca5 / +2d4209 / +ba0a44). Not pinned down.
+  Rerun with the corrected test: passed.
+- **Host stuck in the pause menu when the joiner dies (Mekutama):** a new player body's
+  `ReceivePossessed` runs on the host and sets `GameOnly` input and no cursor for player 0. Came with
+  every joiner respawn or join. `DN.menuMouse` gives mouse and keys back to the open pause menu,
+  inventory, journal or sleep screen. Checked for the first two; a real Esc press closes the menu.

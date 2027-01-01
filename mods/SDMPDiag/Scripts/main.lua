@@ -11350,8 +11350,43 @@ DN.deathMouse = function(pc)
         end
     end
 end
+-- The same with a menu open: a joiner who came in or came back to life left the
+-- host stuck in the pause menu, nothing could be clicked and Esc did nothing
+-- (Mekutama). Same for the inventory, journal and sleep screen.
+DN.menuMouse = function(pc)
+    if not dnValid(pc) or safe(function() return pc.bShowMouseCursor end, true) ~= false then return end
+    local fresh = false
+    for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
+        if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true)
+           and (safe(function() return p:GetGameTimeSinceCreation() end, 99) or 99) < 10 then fresh = true end
+    end
+    local me = safe(function() return pc.Pawn end, nil)
+    local hud = safe(function() return pc:GetHUD() end, nil)
+    local function up(w) return dnValid(w) and safe(function() return w:IsInViewport() and w:IsVisible() end, false) end
+    local w, name = dnValid(hud) and zaHas(hud, "PauseMenu") and safe(function() return hud.PauseMenu end, nil) or nil, "pause menu"
+    if not up(w) then
+        w = nil
+        if fresh and dnValid(me) then
+            local inv = safe(function() return me.BP_JigMultiplayer.InventoryWidgetRef end, nil)
+            local jou = safe(function() return me["JournalOpen?"] end, false) == true and safe(function() return me.InGameUI.JournalUI end, nil) or nil
+            if up(inv) then w, name = inv, "inventory"
+            elseif dnValid(jou) then w, name = jou, "journal"
+            else
+                for _, x in ipairs(safe(function() return FindAllOf("SleepingUI_C") end, nil) or {}) do if up(x) then w, name = x, "sleep screen" end end
+            end
+        end
+    end
+    if not w then return end
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    local ok, e = pcall(function()
+        if name == "pause menu" then lib:SetInputMode_UIOnlyEx(pc, w, 0, false) else lib:SetInputMode_GameAndUIEx(pc, w, 0, false, false) end
+    end)
+    pc.bShowMouseCursor = true
+    log(("RS: a joiner's new body took the mouse from the host's %s, gave it back -> %s"):format(name, tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120))))
+end
 DN.keepTick = function()
     if not dnIsHost() then return end
+    pcall(DN.menuMouse, dnLocalPC())
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if pc and (not dnValid(me) or safe(function() return me["PlayerDead?"] end, false) == true) then pcall(DN.deathMouse, pc) end
