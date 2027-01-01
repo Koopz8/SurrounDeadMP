@@ -2,7 +2,7 @@
      Two-player co-op for SurrounDead over UE4SS. Main menu: F7 hosts, F8 joins
      the IP in config.txt. Test tooling lives in tools/ (test.bat, playtest.bat).
 ]]
-local SDMP_VERSION = "0.1.29-beta"
+local SDMP_VERSION = "0.1.30-beta"
 
 local UEHelpers = require("UEHelpers")
 -- LoadAsset wants "/Game/X/Name.Name": with only the package it does nothing and
@@ -5721,7 +5721,7 @@ end
 -- that function, and the hook above doesn't see it: theirs went to the host
 -- (Alpha47400). Each one is hooked once the game has loaded it.
 BD.PU.kids = function()
-    if not dnIsHost() or not BD.PU.done then return end
+    if not BD.PU.done or not dnIsHost() or not dnCoop() then return end   -- alone there's nobody to mix up
     BD.PU.kid = BD.PU.kid or {}
     local seen = {}
     for _, a in ipairs(safe(function() return FindAllOf("Buildable_MASTER_C") end, nil) or {}) do
@@ -5731,10 +5731,17 @@ BD.PU.kids = function()
             seen[c:GetAddress()] = true
             local path = bdPath(c)
             if path:find("Buildable_MASTER", 1, true) then break end
-            local fn = StaticFindObject(path .. ":OnServerExecuteInteract")
-            if dnValid(fn) and BD.PU.kid[path] ~= fn:GetAddress() then
-                local ok = pcall(RegisterHook, path .. ":OnServerExecuteInteract", BD.PU.done)
-                if ok then BD.PU.kid[path] = fn:GetAddress(); log("BD: pickup hook for " .. (path:match("([%w_]+)$") or path)) end
+            -- Each kind of part once, and never by asking for the function by name:
+            -- most parts don't have their own, and looking for something that isn't
+            -- there takes the game ~28 ms each. A big base froze every 5 s (HoldShiftMike).
+            if BD.PU.kid[path] ~= c:GetAddress() then
+                local own = false
+                c:ForEachFunction(function(fn)
+                    if fn:GetFName():ToString() == "OnServerExecuteInteract" and bdPath(fn) == path .. ":OnServerExecuteInteract" then own = true; return true end
+                end)
+                local ok = not own or pcall(RegisterHook, path .. ":OnServerExecuteInteract", BD.PU.done)
+                if ok then BD.PU.kid[path] = c:GetAddress() end
+                if ok and own then log("BD: pickup hook for " .. (path:match("([%w_]+)$") or path)) end
             end
             c = safe(function() return c:GetSuperStruct() end, nil)
         end

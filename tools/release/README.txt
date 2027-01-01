@@ -1,4 +1,4 @@
-SurrounDead Co-op  -  v0.1.29-beta
+SurrounDead Co-op  -  v0.1.30-beta
 ===================================
 
 Two-player co-op for SurrounDead. One player hosts their save, a friend

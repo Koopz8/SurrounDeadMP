@@ -2066,3 +2066,12 @@ Logs are in both players' reports; the joiner's clock is one hour ahead of the h
   should have given); none of the crate loot was in the host's inventory; both slept at the same time in
   two separate sleeping bags (the logs show them in bed together for about a second at most); the host's
   radiation noise stops when the joiner is cured, and they'll report back after playing 0.1.29.
+- Black market crate, 2027-01-01: the katana and keycards were still missing after a rejoin, so the host didn't
+  have them either. The host's "-> added" only says that `AddNewItemSomewhere` ran without an error, not that the
+  item got in (`PJ.giveBack`). Idea to test: with no room the game drops the item at the HOST's feet.
+- 0.1.29 stutter (HoldShiftMike, host, 144 -> 5 fps every few seconds, also alone): `BD.PU.kids`, which
+  asked every 5 s for a function most kinds of building part don't have (a miss takes ~40 ms each here).
+  Measured with 14 parts, two games on the 9900K: host froze 506-591 ms every 5.5 s; fixed in 0.1.30: nothing over
+  60 ms in 31 s. Now it reads the class's own function list, once per class, and only with a joiner in. To find such
+  lookups: research/stage/tools/fr.lua (wraps StaticFindObject/FindAllOf, lists frames over 60 ms), base.lua places parts.
+- ShariDC (joiner): the Journal info page says 1 day survived and 0 zombies killed; skill points work.
