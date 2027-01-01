@@ -5158,6 +5158,7 @@ DR.hook = drHook
 -- wiggle every replicated part by a hair and back, so the host's current
 -- pose is sent again even though it hasn't really changed
 DR.nudge = function(a)
+    if not dnValid(a) then return end   -- called 2.5 s later: the world can be gone
     local comps = safe(function() return a:K2_GetComponentsByClass(StaticFindObject("/Script/Engine.SceneComponent")) end, nil) or {}
     local saved = {}
     for i = 1, #comps do
@@ -5171,9 +5172,9 @@ DR.nudge = function(a)
     pcall(function() a:ForceNetUpdate() end)
     gameDelay(400, function()
         for _, s2 in ipairs(saved) do
-            pcall(function() s2.c:K2_SetRelativeRotation(s2.r, false, {}, false) end)
+            if dnValid(s2.c) then pcall(function() s2.c:K2_SetRelativeRotation(s2.r, false, {}, false) end) end
         end
-        pcall(function() a:ForceNetUpdate() end)
+        if dnValid(a) then pcall(function() a:ForceNetUpdate() end) end
     end)
 end
 DR.toggle = function(a, who)
@@ -5664,6 +5665,7 @@ BD.PU.hook = function()
             if not dnIsHost() then return end
             local d, n = safe(function() return item:get() end, nil), math.max(1, tonumber(safe(function() return count:get() end, 1)) or 1)
             gameDelay(100, function()
+                if not (dnValid(j) and dnValid(d)) then return end
                 local good, e = pcall(BD.addedFor, j, d, n)
                 if not good then log("PJ: " .. tostring(e):sub(1, 200)) end
             end)
@@ -5677,14 +5679,16 @@ BD.PU.hook = function()
             BD.PU.box = nil
             if l.t - box.t < 0.8 then
                 gameDelay(80, function()
+                    if not (dnValid(box.who) and dnValid(l.da) and dnValid(l.p)) then return end
                     local good, e = pcall(BD.PU.give, box.who, l)
                     if not good then log("BD: pickup " .. tostring(e):sub(1, 200)) end
                 end)
             end
         end
-        if BD.SC.last then gameDelay(100, function() local good, e = pcall(BD.SC.check, l); if not good then log("SC: " .. tostring(e):sub(1, 200)) end end) end
+        if BD.SC.last then gameDelay(100, function() if not dnValid(l.p) then return end local good, e = pcall(BD.SC.check, l); if not good then log("SC: " .. tostring(e):sub(1, 200)) end end) end
         if dnIsHost() and dnValid(l.da) and BD.HV.gives[bdPath(l.da):match("([%w_]+)$") or ""] then
             gameDelay(100, function()
+                if not (dnValid(l.da) and dnValid(l.p)) then return end
                 local good, e = pcall(BD.HV.check, l)
                 if not good then log("PJ: " .. tostring(e):sub(1, 200)) end
             end)
@@ -5705,6 +5709,7 @@ BD.PU.hook = function()
         if not l or not t or os.clock() - l.t > 0.2 or os.clock() - t > 0.2 then return end
         if not dnValid(who) or className(who) ~= "BP_PlayerCharacter_C" or who:IsLocallyControlled() or not dnValid(l.da) then return end
         gameDelay(50, function()
+            if not (dnValid(who) and dnValid(l.da) and dnValid(l.p)) then return end
             local good, e = pcall(BD.PU.give, who, l)
             if not good then log("BD: pickup " .. tostring(e):sub(1, 200)) end
         end)
@@ -6366,8 +6371,12 @@ BD.GC.tick = function()
                 if dnIsHost() then return end
                 local c = ctx:get()
                 gameDelay(1, function() pcall(function()
+                    -- the game also calls this while it closes the world (the host left):
+                    -- by now the component is gone, and asking it crashed the joiner
                     local me = dnLocalPC().Pawn
-                    if c:GetOwner():GetAddress() ~= me:GetAddress() then return end
+                    if not (dnValid(c) and dnValid(me)) then return end
+                    local o = c:GetOwner()
+                    if not dnValid(o) or o:GetAddress() ~= me:GetAddress() then return end
                     local sent = bdForward(me, me.BP_JigMultiplayer, { A = BD.GC.TAG, B = 1, C = 0, D = 0 })
                     log("GC: I left the radiation, told the host -> " .. tostring(sent))
                 end) end)
@@ -10092,6 +10101,7 @@ end
 -- pieces from the standard table. The joiner says which one; the host puts its own
 -- back when it clicks (CurrentCraftingTable counts the tables from 0).
 BD.CR.click = function(ui)
+    if not dnValid(ui) then return end
     local c = safe(function() return ui.MPComponent end, nil)
     if not dnValid(c) then return end
     if not dnIsHost() then BD.CR.tell(c); return end
@@ -10180,6 +10190,7 @@ BD.crHook = function()
             if dnValid(w) then used[w:GetAddress()] = true end
         end
         gameDelay(100, function()
+            if not (dnValid(jig) and dnValid(da) and dnValid(o)) then return end
             local good, e = pcall(BD.addedFor, jig, da, n)
             if not good then log("CR: " .. tostring(e):sub(1, 200)) end
             -- this way of crafting doesn't tell the joiner what it used up
@@ -12522,7 +12533,8 @@ do
     A.qClient = function()
         if A.qc1 or not (fread("sdmp_phase.txt") or ""):find("quest1") then return end
         A.qc1 = true
-        gameDelay(2000, function()
+        local tries, look = 0, nil
+        look = function()
             local me
             for _, c in ipairs(FindAllOf("NarrativeComponent") or {}) do
                 local o = c:GetOwner()
@@ -12531,11 +12543,14 @@ do
             local p = me and safe(function() return me:GetParty() end, nil)
             local n = dnValid(p) and #(safe(function() return p:GetInProgressQuests() end, nil) or {}) or 0
             local hud = dnValid(CS.QP.ui) and CS.QP.uiParty ~= 0
+            tries = tries + 1
+            if not (n > 0 and hud) and tries < 12 then gameDelay(1000, look) return end   -- it comes up a few seconds later on a busy PC
             alog(("QT RESULT(client) I see the co-op party's quests: party=%s quests=%d questHUD=%s -> %s"):format(tostring(dnValid(p)), n, tostring(hud), (n > 0 and hud) and "PASS" or "FAIL"))
             local lc = safe(function() return dnLocalPC().LevellingComponent end, nil)
             A.qXP0 = dnValid(lc) and (lc.CurrentLevel * 1e7 + lc.CurrentXP) or 0
             fwrite("sdmp_phase.txt", "quest1 seen")
-        end)
+        end
+        gameDelay(2000, look)
     end
     A.qClient2 = function()
         if A.qc2 or not (fread("sdmp_phase.txt") or ""):find("quest2") then return end

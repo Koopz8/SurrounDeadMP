@@ -2024,9 +2024,11 @@ Reports on 0.1.28-beta from Alpha47400, ShariDC (joiner) and Mekutama (host).
 - Suite (2027-01-01, 9:10 AM): 14 of 15. `persist` failed by its own doing: it killed the joiner with a
   bare hit, which also takes the host's body (`DN.bleedOut` gives it back), so the new "wait for a
   dead host" rule held the joiner for 30 s. The test uses `DN.bleedOut` now.
-- **Open, rare:** the joiner crashed in the bunker test, 1 s after the host closed their game. Same
-  stack as one crash on 2026-12-25 (loot test, mid-play): a property read from one of our loops, in
-  UE4SS (+b0dca5 / +2d4209 / +ba0a44). Not pinned down.
+- **The joiner crashed about 1 s after the host closed their game** (5 of 5 bunker tests on 1 January, once in the
+  loot test on 25 December). While the world closes the game calls `StopRadiation`; the mod's hook waited 1 ms and
+  then asked the component for its owner, and by then it was gone. Fixed with `dnValid` after the wait, and in the other
+  places that wait before using something from a hook. Found by writing every Lua line number to a file from the
+  moment the host was lost (`debug.sethook`).
   Rerun with the corrected test: passed.
 - **Host stuck in the pause menu when the joiner dies (Mekutama):** a new player body's
   `ReceivePossessed` runs on the host and sets `GameOnly` input and no cursor for player 0. Came with
