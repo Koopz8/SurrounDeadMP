@@ -2062,3 +2062,7 @@ Logs are in both players' reports; the joiner's clock is one hour ahead of the h
   doesn't change after a charcoal tablet; sleeping shows "survive the night" but time moves on (they
   were never both in bed for more than a second in the logs).
 - Nexus page: Mason keeps the "AI Assisted" tag (2027-01-01). Don't change it.
+- ShariDC's answers: the laptop was used from the joiner's own inventory (they don't know which quest it
+  should have given); none of the crate loot was in the host's inventory; both slept at the same time in
+  two separate sleeping bags (the logs show them in bed together for about a second at most); the host's
+  radiation noise stops when the joiner is cured, and they'll report back after playing 0.1.29.
