@@ -2120,3 +2120,5 @@ Not clear yet whether they see a freeze. What the host does at about that pace:
 - The 0.1.30 measurement: two 31 s runs on the host, worst frame 49 and 41 ms, 14 parts only.
 - The 9.2 s hitch was on the joiner's game. No common cause found.
 Next: time `PJ.save` with ~150 items and run fr.lua with a few hundred parts; lower its 60 ms limit to 25.
+- Mike, 2:52 PM: capped at 144 fps, drops to ~20 "for the tiniest fraction of a second" = one ~50 ms frame, every 10-12 s. Checking
+  whether it also happens away from the base. Measure with research/stage/tools/jobs.lua (frames over 20 ms + which mod job ran; not run yet).
