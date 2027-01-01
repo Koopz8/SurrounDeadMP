@@ -1990,3 +1990,40 @@ Same report on Nexus and Discord, seen on a version older than 0.1.22 (not said 
   Passed 3 of 3 right after on the same code. The check should wait for the request instead.
 - 0.1.28-beta released 2026-12-28 on Nexus and Discord (zip md5 c9538e27b872125e424aeb2bcb15eb6a, 0.1.27 archived).
   The Radmin VPN tip was added to the Nexus page (Playing section) at the same time.
+
+## 0.1.29 work (2027-01-01, not released)
+
+Reports on 0.1.28-beta from Alpha47400, ShariDC (joiner) and Mekutama (host).
+
+- **The game reuses memory addresses.** Lists keyed by `GetAddress()` alone took a new object for
+  one already done. Key by address .. ":" .. FName (`DR.id`). Changed: `CS.groundDone`,
+  `CS.gearDone`, `GV.done`, `DR.rep`, `DN.ghosts`, `ZA.down`.
+- **Joiner cut off as loading ends (in 0.1.28 too):** `BD.GR` cleared the net flags of `Grass` before
+  the class's network data was set up, which shifts the call numbers. It now waits for the own pawn.
+- **Far enemies:** the game sends enemies to 150 m but draws most of them to 225 m, so the host saw
+  enemies the joiner didn't have. `ZA.reach` raises `NetCullDistanceSquared` to the last
+  `AIOSubject` layer. 8 zombies placed at 190 m: joiner has all 8. Within 140 m both lists were the
+  same at 8 places (up to 78 zombies). Whether this is what Alpha saw is not proven.
+- **Bodies:** the host sends the body's real place (`ZA.sendPlace`), animals too. A body that fell
+  out of the world was destroyed for both players: `ZA.hostBody` puts it back where it died (third
+  time without physics). Tested by pushing bodies 25 m down. The game itself removes a body after
+  20 minutes.
+- **Full bags:** salvaged metal, rocks and well bottles drop at the joiner's own feet.
+- **Infection:** items with "Subdue Infection" (med kits, infestation sample) work for a joiner;
+  the cure hides the bar at once (`BD.MED`).
+- **New game:** a joiner starts fresh; what they had is kept in `sdmp_world_<id>_old%20world.*` and
+  the older world gives it back (12 of 12). Level, skills and party quests are kept per host and are
+  NOT reset in a new world.
+- **Bed:** the joiner's spawn point is saved per world (`sdmp_bed_*.txt`). Set, rejoined, killed 45 m
+  away: came back at the bed.
+- Also fixed: stuck HUD, healed on rejoin, radiation that never stopped, both dead at once, deer
+  XP/looting, wood when both chop, crafted and picked-up things going to the host.
+- Big inventory: 520 items in nested backpacks came back 520 of 520 and showed on screen.
+- **Testing trap:** New Game blanks `CurrentSaveGameName` in `EmsUser.ini`; set it back to `new`, or
+  the menu has no Continue.
+- Suite (2027-01-01, 9:10 AM): 14 of 15. `persist` failed by its own doing: it killed the joiner with a
+  bare hit, which also takes the host's body (`DN.bleedOut` gives it back), so the new "wait for a
+  dead host" rule held the joiner for 30 s. The test uses `DN.bleedOut` now.
+- **Open, rare:** the joiner crashed in the bunker test, 1 s after the host closed their game. Same
+  stack as one crash on 2026-12-25 (loot test, mid-play): a property read from one of our loops, in
+  UE4SS (+b0dca5 / +2d4209 / +ba0a44). Not pinned down.

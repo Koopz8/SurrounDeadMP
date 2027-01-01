@@ -552,7 +552,8 @@ local function listControllers()
         local pcs = FindAllOf("PlayerController")
         if not pcs then return end
         for _, c in ipairs(pcs) do
-            if c:IsValid() then out[#out+1] = c end
+            -- (someone who left stays in this list for up to a minute)
+            if c:IsValid() and not safe(function() return c:IsActorBeingDestroyed() end, false) then out[#out+1] = c end
         end
     end)
     LOGF.pcs = #out > 0 and { at = now, l = { table.unpack(out) } } or nil
@@ -2686,8 +2687,57 @@ end
 -- 0,0,0: "far away", and joiners lost the body about 4 s after the kill, before
 -- anyone could loot it. The host keeps bodies near a joiner on the network, and
 -- the joiner's copy (which stayed standing) falls over by itself.
+-- A body the joiner didn't have yet when it died (they came closer or joined
+-- later) was made at 0,0,0 on their side and fell into nothing: the host could
+-- loot it, they saw none (ShariDC). Without its capsule the host's game doesn't
+-- write where it is any more, so write that here.
+ZA.sendPlace = function(z, l)
+    z.ReplicatedMovement.Location = { X = l.X, Y = l.Y, Z = l.Z + 90 }
+    StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(z, FName("ReplicatedMovement"))
+end
+-- host: a body that falls through the ground is removed by the game when it is
+-- deep enough, for both players (Alpha47400). Put it back where it died; if it
+-- keeps falling, leave it there without physics.
+ZA.hostBody = function(z)
+    ZA.hb = ZA.hb or {}
+    local m = z.Mesh
+    if not ZA.ok(m) then return end
+    local k, l = z:GetAddress() .. ":" .. z:GetFName():ToString(), m:K2_GetComponentLocation()
+    local b = ZA.hb[k]
+    if not b then
+        if l.X ~= 0 or l.Y ~= 0 then ZA.hb[k] = { X = l.X, Y = l.Y, Z = l.Z, n = 0, at = os.clock() } end
+        return
+    end
+    if b.n >= 3 or l.Z > b.Z - 1500 then return end
+    b.n = b.n + 1
+    if b.n == 3 then
+        m:SetAllBodiesSimulatePhysics(false)
+        m:SetSimulatePhysics(false)
+    end
+    pcall(function() m:SetAllPhysicsLinearVelocity({ X = 0, Y = 0, Z = 0 }, false) end)
+    m:K2_SetWorldLocation({ X = b.X, Y = b.Y, Z = b.Z + (b.n == 3 and 5 or 40) }, false, {}, true)
+    log(("ZA: host: a %s's body fell through the ground (%.0f down), put back (try %d)"):format(className(z), b.Z - l.Z, b.n))
+end
+-- host: how far away an enemy is sent to joiners. The game sends them up to
+-- 150 m but draws most of them up to 225 m, so the host saw (and shot at)
+-- enemies that weren't there for the joiner. Send them as far as they're drawn.
+ZA.reach = function()
+    ZA.far = ZA.far or {}
+    for _, a in ipairs(safe(function() return FindAllOf("BP_AI_C") end, nil) or {}) do
+        if ZA.ok(a) and zaHas(a, "AIOSubject") then
+            local c = className(a)
+            if ZA.far[c] == nil then
+                ZA.far[c] = safe(function() local L = a.AIOSubject.OptimizationLayers; return L[#L].LayerRadius end, nil)
+                if type(ZA.far[c]) ~= "number" then ZA.far[c] = false end
+            end
+            local d = ZA.far[c] and math.min(ZA.far[c], 22500) ^ 2
+            if d and a.NetCullDistanceSquared < d then a.NetCullDistanceSquared = d end
+        end
+    end
+end
 ZA.keepBody = function(z)
     if not (zaHas(z, "IsDead?") and safe(function() return z["IsDead?"] end, false) == true) then return end
+    pcall(ZA.hostBody, z)
     if safe(function() return z.bAlwaysRelevant end, true) then return end
     local m = safe(function() return z.Mesh end, nil)
     if not ZA.ok(m) then return end
@@ -2698,6 +2748,7 @@ ZA.keepBody = function(z)
             local q = safe(function() return p:K2_GetActorLocation() end, nil)
             if q and (q.X - l.X)^2 + (q.Y - l.Y)^2 < 15000^2 then
                 pcall(function() z.bAlwaysRelevant = true end)
+                pcall(ZA.sendPlace, z, l)
                 pcall(function() z:ForceNetUpdate() end)
                 ZA.bodyN = (ZA.bodyN or 0) + 1
                 if ZA.bodyN <= 3 then log("ZA: keeping a zombie's body for the joiner") end
@@ -2708,8 +2759,9 @@ ZA.keepBody = function(z)
 end
 ZA.fall = function(z, key)
     ZA.down = ZA.down or {}
-    if ZA.down[key] then return end
-    ZA.down[key] = true
+    local id = safe(function() return z:GetFName():ToString() end, "")   -- another zombie may have had this address before
+    if ZA.down[key] == id then return end
+    ZA.down[key] = id
     -- the game only lets you loot it when this is set, and doesn't send it
     if zaHas(z, "Dead") then pcall(function() z.Dead = true end) end
     if ZA.last[key] and zaHas(z, "DeathSound") then ZA.cry(z, safe(function() return z.DeathSound end, nil), "death") end
@@ -2768,6 +2820,54 @@ ZA.bodyWatch = function(z, key)
     ZA.upN = (ZA.upN or 0) + 1
     if ZA.upN <= 5 then log(("ZA: %s's body fell through the ground (%.0f down), put back (try %d)"):format(className(z), b.Z - l.Z, b.n)) end
 end
+-- Deer, bears, wolves and rabbits. When one dies the host's game removes its
+-- capsule, which is the actor's position: Unreal then thinks it lies at 0,0,0,
+-- too far from the joiner, and takes it away from them (Alpha47400, ShariDC). The
+-- host keeps it relevant and marks it dead with the same number the zombies use;
+-- the joiner's copy, which was never told it died, drops and can be looted.
+ZA.GAME_DEAD = 0.5
+ZA.animals = function(isHost)
+    for _, a in ipairs(safe(function() return FindAllOf("BP_Animal_C") end, nil) or {}) do
+        if ZA.ok(a) and zaHas(a, "IsDead?") and zaHas(a, "Health") and not safe(function() return a.bActorIsBeingDestroyed end, true) then
+            local v = safe(function() return a.AnimRootMotionTranslationScale end, nil)
+            local marked = type(v) == "number" and math.abs(v - ZA.GAME_DEAD) < 0.001
+            if isHost then
+                if safe(function() return a["IsDead?"] end, false) == true then
+                    pcall(ZA.hostBody, a)
+                    if not marked then ZA.animalDied(a) end
+                end
+            elseif marked then
+                local key = a:GetAddress()
+                if a["IsDead?"] ~= true then
+                    a["IsDead?"] = true
+                    a.Health = 0.0
+                    if ZA.down then ZA.down[key] = nil end   -- another actor had this address before
+                    pcall(function() a:StopAnimMontage(nil) end)
+                    pcall(function() a.Mesh.bPauseAnims = true end)
+                    ZA.fall(a, key)
+                    ZA.gameN = (ZA.gameN or 0) + 1
+                    if ZA.gameN <= 5 then log("ZA: " .. className(a) .. " died, its body stays here") end
+                end
+                pcall(ZA.bodyWatch, a, key)
+            end
+        end
+    end
+end
+ZA.animalDied = function(a)
+    local l, near = safe(function() return a.Mesh:K2_GetComponentLocation() end, nil), false
+    for _, p in ipairs(l and livePlayers(5) or {}) do
+        local q = ZA.ok(p) and not safe(function() return p:IsLocallyControlled() end, true) and safe(function() return p:K2_GetActorLocation() end, nil)
+        if q and (q.X - l.X)^2 + (q.Y - l.Y)^2 < 15000^2 then near = true end
+    end
+    if not near then return end
+    pcall(function() a.bAlwaysRelevant = true end)
+    pcall(ZA.sendPlace, a, l)
+    pcall(function() a.AnimRootMotionTranslationScale = ZA.GAME_DEAD end)
+    pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(a, FName("AnimRootMotionTranslationScale")) end)
+    pcall(function() a:ForceNetUpdate() end)
+    ZA.gameN = (ZA.gameN or 0) + 1
+    if ZA.gameN <= 5 then log("ZA: keeping the body of a " .. className(a) .. " for the joiner") end
+end
 -- one zombie's signal, now
 ZA.hurt = function(z)
     if not ZA.ok(z) then return end
@@ -2783,6 +2883,7 @@ end
 function zaHostMarkCrawlers()
     ZA.mt = (ZA.mt or 0) + 1
     if ZA.mt % 4 ~= 0 then return end   -- once a second
+    if ZA.mt % 12 == 0 and next(livePlayers(5), 1) then pcall(ZA.reach) end
     local helper
     for _, z in ipairs(CS_allZombies()) do
         if ZA.ok(z) then
@@ -2856,6 +2957,7 @@ local function zombieSwingMirror()
     if isHost then   -- host / single player: real swings
         if report and (ZA.hostSaid or 0) < 3 then ZA.hostSaid = (ZA.hostSaid or 0) + 1; log("ZA status: has authority, not mirroring") end
         pcall(zaHostMarkCrawlers)
+        if ZA.tick % 1 == 0 then pcall(ZA.animals, true) end
         return
     end
     local players = {}
@@ -2868,6 +2970,10 @@ local function zombieSwingMirror()
     if #players == 0 then
         if report then log("ZA status: client, no BP_PlayerCharacter_C found") end
         return
+    end
+    if ZA.tick % 0.5 == 0 then
+        local good, e = pcall(ZA.animals, false)
+        if not good and not ZA.gameErr then ZA.gameErr = true; log("ZA: animals: " .. tostring(e):sub(1, 200)) end
     end
     st.nz, st.best, st.bspd, st.bdz = 0, 1e9, -1, 0
     local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
@@ -3253,6 +3359,7 @@ local function dnHostTick()
             if not curOk or cur:GetAddress() ~= r.pawn:GetAddress() then
                 local ok = pcall(function() r.pc:Possess(r.pawn) end)
                 log("DN: host lost its pawn to the death code - re-possess " .. tostring(ok))
+                DN.oneHud(r.pawn)
                 DN.repossess = nil
             end
         end
@@ -3397,7 +3504,7 @@ local function dnGhostSweep()
                 end
             end
             if role == 3 then
-                local k = safe(function() return p:GetAddress() end, 0)
+                local k = safe(function() return p:GetAddress() .. ":" .. p:GetFName():ToString() end, "")
                 if not DN.ghosts[k] then
                     DN.ghosts[k] = true
                     local l = safe(function() return p:K2_GetActorLocation() end, nil)
@@ -3526,6 +3633,18 @@ local function clothingResend(why, only)
     end
     log(("CS: queued %d clothing/body meshes on %d players (%s)"):format(sent, pawns, why))
 end
+-- Unreal refuses a message bigger than 64 KB, on both ends. A joiner's whole
+-- inventory is one message: with about 300 items it got too big, the joiner saw
+-- empty slots and no gear, and a new game with the same host changed nothing
+-- (Alpha47400, 351 items). Both machines need this before the inventory is sent.
+CS.bigMsg = function()
+    if CS.big then return end
+    CS.big = pcall(function()
+        StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):ExecuteConsoleCommand(
+            UEHelpers.GetWorld(), "net.MaxConstructedPartialBunchSizeBytes 4194304", nil)
+    end)
+    log("CS: room for a big inventory -> " .. tostring(CS.big))
+end
 local function clothingDrain()
     if not CS.queue or #CS.queue == 0 then return end
     if not CS.cvar then
@@ -3599,7 +3718,7 @@ local function gearReplicate()
             pcall(function() p.Children:ForEach(function(_, e) list[#list + 1] = e:get() end) end)
             for _, a in ipairs(list) do
                 if dnValid(a) then
-                    local k = safe(function() return a:GetAddress() end, 0)
+                    local k = safe(function() return a:GetAddress() .. ":" .. a:GetFName():ToString() end, "")   -- addresses are used again
                     if not CS.gearDone[k] and safe(function() return a.bReplicates end, true) == false
                        and dnValid(safe(function() return a:GetAttachParentActor() end, nil))
                        and className(a):find("Pickup") then
@@ -3647,6 +3766,9 @@ local function groundReplicate()
         if dnValid(a) then
             seen = seen + 1
             local k = safe(function() return a:GetAddress() end, 0)
+            -- (the game uses an address again: remembered by that alone, a new
+            -- item was taken for an old one and never showed up for the joiner)
+            k = k .. ":" .. safe(function() return a:GetFName():ToString() end, "")
             if not CS.groundDone[k] and safe(function() return a.bReplicates end, true) == false
                and not dnValid(safe(function() return a:GetAttachParentActor() end, nil))
                and CS.inPlayWorld(a) then
@@ -4422,7 +4544,7 @@ local function gearVisualsSweep()
             pcall(function() p.Children:ForEach(function(_, e) list[#list + 1] = e:get() end) end)
             for _, a in ipairs(list) do
                 if dnValid(a) and className(a):find("Pickup") then
-                    local k = safe(function() return a:GetAddress() end, 0)
+                    local k = safe(function() return a:GetAddress() .. ":" .. a:GetFName():ToString() end, "")
                     if not GV.done[k] then
                         GV.done[k] = true
                         local root = safe(function() return a.RootComponent end, nil)
@@ -4479,7 +4601,17 @@ RS.oldUI = function(me)
             if dnValid(w) and w:GetAddress() ~= k and safe(function() return w:IsInViewport() end, false) and pcall(function() w:RemoveFromParent() end) then n = n + 1 end
         end
     end
+    local sc = zaHas(me, "ScopesUI") and safe(function() return me.ScopesUI end, nil)
+    for _, w in ipairs(dnValid(sc) and safe(function() return FindAllOf("ScopesUI_C") end, nil) or {}) do
+        if dnValid(w) and w:GetAddress() ~= sc:GetAddress() and safe(function() return w:IsInViewport() end, false) then pcall(function() w:RemoveFromParent() end) end
+    end
     if n > 0 then log("RS: took the old body's HUD off the screen (" .. n .. ")") end
+end
+-- Taking a body back makes a second HUD, and the first one stays on top of it
+-- with the old numbers: the host seemed to take no damage and never got hungry,
+-- and the hotbar was a blur of two (Mekutama, after a joiner's Suicide).
+DN.oneHud = function(me)
+    for _, t in ipairs({ 300, 2000, 6000 }) do gameDelay(t, function() pcall(RS.oldUI, me) end) end
 end
 local function joinerRespawnSweep()
     RS.t = RS.t + 0.25
@@ -4672,6 +4804,10 @@ local function dnOnDamage(damaged, dmg, inst, causer)
         if DN.meleeCopy and select(2, pcall(DN.meleeCopy, causer)) == true then
             pcall(function() dmg:set(0.0) end)   -- the joiner's own game reports its melee hits
             return
+        end
+        if className(a):find("^BP_Animal") then   -- a deer's XP as well
+            pcall(PK.hit, a, inst, causer)
+            gameDelay(60, function() if ZA.ok(a) and dnCoop() and zaHas(a, "IsDead?") and a["IsDead?"] == true then pcall(ZA.animalDied, a) end end)
         end
         if className(a):find("Zombie") then
             pcall(PK.hit, a, inst, causer)
@@ -4905,8 +5041,10 @@ local function drIsOpen(a)
     return nil
 end
 DR.isOpen = drIsOpen
+-- not by address alone: the game uses those again for the next door it loads
+DR.id = function(a) return a:GetAddress() .. ":" .. a:GetFName():ToString() end
 local function drMakeReplicated(a)
-    local k = a:GetAddress()
+    local k = DR.id(a)
     if DR.rep[k] then return end
     pcall(function() a:SetReplicates(true) end)
     pcall(function() a.NetUpdateFrequency = 10.0 end)
@@ -4939,7 +5077,7 @@ local function drHostTick()
     end
     if #remotes == 0 then return end
     for _, a in ipairs(drAll(part)) do
-        if not DR.rep[a:GetAddress()] then
+        if not DR.rep[DR.id(a)] then
             local l = safe(function() return a:K2_GetActorLocation() end, nil)
             if l then
                 for _, r in ipairs(remotes) do
@@ -5213,6 +5351,7 @@ BD.receive = function(jig, payload)
     if u.A == BD.INF.TAG then gameDelay(1, function() local ok, e = pcall(BD.INF.rx, who, u); if not ok then log("INF: " .. tostring(e):sub(1, 150)) end end); return end
     if u.A == BD.THROW then gameDelay(1, function() pcall(BD.TH.fromJoiner, who, u) end); return end
     if u.A == BD.GH.TAG then gameDelay(1, function() local ok, e = pcall(BD.GH.rx, who, u); if not ok then log("GH: " .. tostring(e):sub(1, 150)) end end); return end
+    if u.A == BD.GC.TAG then gameDelay(1, function() local ok = pcall(function() who.RadiationComponent:StopRadiation() end); log("GC: a joiner left the radiation, stopped here too -> " .. tostring(ok)) end); return end
     if u.A == BD.RP.TAG then gameDelay(1, function() local ok, e = pcall(BD.RP.rx, who, u); if not ok then log("RP: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.SC.TAG then gameDelay(1, function() local ok, e = pcall(BD.SC.rx, who, u); if not ok then log("SC: " .. tostring(e):sub(1, 200)) end end); return end
     if u.A == BD.LT.TAG then pcall(BD.LT.told, who, u); return end
@@ -5412,7 +5551,22 @@ BD.HV.hook = function()
 end
 BD.HV.check = function(l)
     -- the wood comes 0.2 s after the last hit
-    if math.abs(l.t - BD.HV.theirs) > 0.5 or math.abs(l.t - BD.HV.mine) < 0.5 or not (dnValid(l.p) and dnValid(l.da)) then return end
+    if math.abs(l.t - BD.HV.theirs) > 0.5 or not (dnValid(l.p) and dnValid(l.da)) then return end
+    if math.abs(l.t - BD.HV.mine) < 0.5 and not l.both then
+        -- Both chopping at once. Whose was it? The joiner's game asks for its wood
+        -- when the tree was theirs, so wait a moment for that.
+        l.both = true
+        gameDelay(900, function()
+            local k = bdPath(l.da)
+            local a = BD.HV.asked and BD.HV.asked[k]
+            if not a or math.abs(a - l.t) > 1.2 then return end
+            BD.HV.asked[k] = nil
+            BD.HV.theirs, BD.HV.mine = l.t, 0
+            local good, e = pcall(BD.HV.check, l)
+            if not good then log("PJ: " .. tostring(e):sub(1, 200)) end
+        end)
+        return
+    end
     log(("PJ: a joiner chopped %s x%d and I got some too, taken back from my %s"):format(
         bdPath(l.da):match("([%w_]+)$") or "?", l.n, tostring(BD.PU.take(l))))
 end
@@ -5518,6 +5672,16 @@ BD.PU.hook = function()
         local l = { da = item:get(), n = math.max(1, tonumber(count:get()) or 1), t = os.clock(), p = o,
             added = safe(function() return added:get() end, true) ~= false }
         BD.PU.last = l
+        local box = BD.PU.box
+        if box and dnIsHost() and dnValid(l.da) and bdPath(l.da):find("/Buildable/", 1, true) then
+            BD.PU.box = nil
+            if l.t - box.t < 0.8 then
+                gameDelay(80, function()
+                    local good, e = pcall(BD.PU.give, box.who, l)
+                    if not good then log("BD: pickup " .. tostring(e):sub(1, 200)) end
+                end)
+            end
+        end
         if BD.SC.last then gameDelay(100, function() local good, e = pcall(BD.SC.check, l); if not good then log("SC: " .. tostring(e):sub(1, 200)) end end) end
         if dnIsHost() and dnValid(l.da) and BD.HV.gives[bdPath(l.da):match("([%w_]+)$") or ""] then
             gameDelay(100, function()
@@ -5528,18 +5692,48 @@ BD.PU.hook = function()
     end)
     local ok2 = pcall(RegisterHook, cls .. "Pickup", function() BD.PU.picked = os.clock() end)
     -- hooks run when a function ends, so by now both of the above are done
-    local ok3 = pcall(RegisterHook, cls .. "OnServerExecuteInteract", function(_, _, by)
+    BD.PU.done = function(ctx, _, by)
         local l, t = BD.PU.last, BD.PU.picked
         BD.PU.last, BD.PU.picked = nil, nil
         local who = safe(function() return by:get() end, nil)
+        -- a chest gives its item 0.2 s later: see JigTryAddItemSomewhere above
+        local box = StaticFindObject("/Game/Blueprints/BuildingSystem/Actors/Containers/BuildableMaster_Container.BuildableMaster_Container_C")
+        if dnValid(who) and dnValid(box) and safe(function() return ctx:get():IsA(box) end, false) then
+            BD.PU.box = not who:IsLocallyControlled() and { who = who, t = os.clock() } or nil
+            return
+        end
         if not l or not t or os.clock() - l.t > 0.2 or os.clock() - t > 0.2 then return end
         if not dnValid(who) or className(who) ~= "BP_PlayerCharacter_C" or who:IsLocallyControlled() or not dnValid(l.da) then return end
         gameDelay(50, function()
             local good, e = pcall(BD.PU.give, who, l)
             if not good then log("BD: pickup " .. tostring(e):sub(1, 200)) end
         end)
-    end)
+    end
+    local ok3 = pcall(RegisterHook, cls .. "OnServerExecuteInteract", BD.PU.done)
     log(("BD: placed-item pickup hooks -> %s %s %s"):format(tostring(ok1), tostring(ok2), tostring(ok3)))
+end
+-- Doors, campfires, benches, chests and sleeping bags have their own version of
+-- that function, and the hook above doesn't see it: theirs went to the host
+-- (Alpha47400). Each one is hooked once the game has loaded it.
+BD.PU.kids = function()
+    if not dnIsHost() or not BD.PU.done then return end
+    BD.PU.kid = BD.PU.kid or {}
+    local seen = {}
+    for _, a in ipairs(safe(function() return FindAllOf("Buildable_MASTER_C") end, nil) or {}) do
+        local c = dnValid(a) and safe(function() return a:GetClass() end, nil)
+        for _ = 1, 4 do   -- a chest's function belongs to the container class above it
+            if not dnValid(c) or seen[c:GetAddress()] then break end
+            seen[c:GetAddress()] = true
+            local path = bdPath(c)
+            if path:find("Buildable_MASTER", 1, true) then break end
+            local fn = StaticFindObject(path .. ":OnServerExecuteInteract")
+            if dnValid(fn) and BD.PU.kid[path] ~= fn:GetAddress() then
+                local ok = pcall(RegisterHook, path .. ":OnServerExecuteInteract", BD.PU.done)
+                if ok then BD.PU.kid[path] = fn:GetAddress(); log("BD: pickup hook for " .. (path:match("([%w_]+)$") or path)) end
+            end
+            c = safe(function() return c:GetSuperStruct() end, nil)
+        end
+    end
 end
 BD.PU.take = function(l)
     local want, jig = l.da:GetAddress(), l.p.BP_JigMultiplayer
@@ -5925,6 +6119,8 @@ end
 BD.addRx = function(who, u)
     local da, n = BD.daByHash(u.B), math.max(1, math.min(100, u.C))
     if not dnValid(da) then log(("PJ: can't find the item a joiner made (hash %d)"):format(u.B)); return end
+    BD.HV.asked = BD.HV.asked or {}
+    BD.HV.asked[bdPath(da)] = os.clock()
     local got = BD.PJ.giveBack(who, { { da = da, n = n } })
     log(("PJ: joiner made %s x%d -> %s"):format(bdPath(da):match("([%w_]+)$") or "?", n, got > 0 and "added" or "FAILED"))
 end
@@ -6150,8 +6346,70 @@ BD.RL.hook = function()
     end)
     log("RL: loop hook -> " .. tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120)))
 end
+-- The Geiger counter. The host's game starts one for a joiner's body as well and
+-- plays it to the host; the call that stops it goes to the joiner, who has none.
+-- So the host heard it for good once a joiner had been in radiation (Mekutama),
+-- and the joiner never did. Silence it here (stopped, it would start again with
+-- the next dose) and start the joiner's own there.
+-- Walking out of a radiation zone stops it on the joiner's own game only (walking
+-- in is sent to the host, walking out isn't). The host went on irradiating them
+-- down to 0 and then hurt them, until they logged in again. So tell the host.
+BD.GC = { TAG = 0x53445244, RC = "/Game/Blueprints/Components/RadiationComponent.RadiationComponent_C", CUE = "/Game/Audio/Geiger_Counter_Sound_Cue.Geiger_Counter_Sound_Cue" }
+BD.GC.tick = function()
+    if not dnIsHost() then
+        if not BD.GC.on and dnValid(StaticFindObject(BD.GC.RC .. ":UpdateGeiger")) then
+            BD.GC.on = pcall(RegisterHook, BD.GC.RC .. ":UpdateGeiger", function(ctx)
+                local c = ctx:get()
+                gameDelay(1, function() local ok, e = pcall(BD.GC.mine, c); if not ok and not BD.GC.err then BD.GC.err = true; log("GC: " .. tostring(e):sub(1, 200)) end end)
+            end)
+            local a = pcall(RegisterHook, BD.GC.RC .. ":StopRadiation", function(ctx)
+                if dnIsHost() then return end
+                local c = ctx:get()
+                gameDelay(1, function() pcall(function()
+                    local me = dnLocalPC().Pawn
+                    if c:GetOwner():GetAddress() ~= me:GetAddress() then return end
+                    local sent = bdForward(me, me.BP_JigMultiplayer, { A = BD.GC.TAG, B = 1, C = 0, D = 0 })
+                    log("GC: I left the radiation, told the host -> " .. tostring(sent))
+                end) end)
+            end)
+            -- what the host says it is: the component's own number comes late here
+            local b = pcall(RegisterHook, "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:Client_UpdateRadiationUI", function(_, v)
+                pcall(function() BD.GC.rad = tonumber(v:get()) or BD.GC.rad end)
+            end)
+            log(("GC: geiger hook -> %s/%s/%s"):format(tostring(BD.GC.on), tostring(a), tostring(b)))
+        end
+        return
+    end
+    for _, p in ipairs(livePlayers(3)) do
+        if dnValid(p) and not safe(function() return p:IsLocallyControlled() end, true) then
+            local g = safe(function() return p.RadiationComponent.Geiger end, nil)
+            if dnValid(g) and BD.GC.quiet ~= g:GetAddress() then
+                BD.GC.quiet = g:GetAddress()
+                local ok = pcall(function() g:SetPaused(true) end)
+                BD.GC.n = (BD.GC.n or 0) + 1
+                if BD.GC.n <= 3 then log("GC: a joiner's geiger counter was playing here, silenced -> " .. tostring(ok)) end
+            end
+        end
+    end
+end
+BD.GC.mine = function(c)
+    if not dnValid(c) then return end
+    local v = math.max(0.05, math.min(1, (100 - (BD.GC.rad or tonumber(c.CurrentRadiation) or 0)) / 100))
+    if dnValid(c.Geiger) then c.Geiger:SetVolumeMultiplier(v); return end
+    local me = safe(function() return dnLocalPC().Pawn end, nil)
+    if not dnValid(me) or c:GetOwner():GetAddress() ~= me:GetAddress() then return end
+    local cue = BD.PJ.asset(BD.GC.CUE)
+    if not cue or StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):GetConsoleVariableBoolValue("Character.GeigerSound") == false then return end
+    c.Geiger = StaticFindObject("/Script/Engine.Default__GameplayStatics"):SpawnSound2D(me, cue, v, 1.0, 0.0, nil, false, true)
+    BD.GC.n = (BD.GC.n or 0) + 1
+    if BD.GC.n <= 3 then log("GC: my geiger counter started -> " .. tostring(dnValid(c.Geiger))) end
+end
 BD.gearTick = function()
+    pcall(CS.bigMsg)
+    pcall(BD.GC.tick)
     pcall(BD.PU.hook)
+    BD.PU.tk = (BD.PU.tk or 0) + 1
+    if BD.PU.tk % 5 == 1 then pcall(BD.PU.kids) end
     pcall(BD.HV.hook)
     pcall(BD.vehTopHook); pcall(BD.NV.hook); pcall(BD.ON.hook); pcall(BD.LZ.hook); pcall(BD.LAB.hook); pcall(BD.IW.hook); pcall(BD.GR.tick)
     pcall(BD.RL.hook)
@@ -6502,7 +6760,9 @@ end
 BD.INF.share = function(a)
     if a["IsDestroyed?"] then return 0 end
     local dc = a.DamageComponent
-    local r = dc.CurrentHealth / dc.StandardHealthValue
+    local h, m = dc.CurrentHealth, dc.StandardHealthValue   -- not numbers while the world is loading
+    if type(h) ~= "number" or type(m) ~= "number" or m <= 0 then return 99 end
+    local r = h / m
     if r >= 1 then return 99 end
     return math.max(1, math.min(98, math.floor(r * 98 + 0.5)))
 end
@@ -6514,10 +6774,10 @@ BD.INF.hostTick = function()
     for _, a in ipairs(list) do
         -- a random one stands only on the host, so the joiner gets it from the
         -- network; the others so that their loot can be opened
-        if not DR.rep[a:GetAddress()] and (a["RandomInfestation?"] or a["IsDestroyed?"]) then
+        if not DR.rep[DR.id(a)] and (a["RandomInfestation?"] or a["IsDestroyed?"]) then
             pcall(function() a:SetReplicates(true) end)
             pcall(function() a:ForceNetUpdate() end)
-            DR.rep[a:GetAddress()] = true
+            DR.rep[DR.id(a)] = true
         end
     end
     for body, e in pairs(PK.idx) do
@@ -7152,12 +7412,24 @@ BD.MED.used = function(p, info)
     gameDelay(50, function()
         local m = dnValid(p) and safe(function() return p.MedicalComponent end, nil)
         if not dnValid(m) then return end
+        if names.subdueinfection and safe(function() return m["Infection?"] end, false) == true then
+            local lib = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+            local full = (tonumber(safe(function() return lib:GetConsoleVariableFloatValue("Difficulty.InfectionTimer") end, 0)) or 0) * 3600
+            local left = tonumber(safe(function() return m.InfectionTimeLeft end, 0)) or 0
+            if left > 0 and full > 0 then
+                m.InfectionTimeLeft = math.min(full, left + math.random(750, 1000))
+                pcall(function() p.Controller:ClientMessage("|Infection subdued for now...", FName(BD.NT.TYPE), 0.0) end)
+            end
+            log(("MED: joiner's item slowed the infection on the host: %.0f -> %.0f s left of %.0f"):format(left, tonumber(m.InfectionTimeLeft) or 0, full))
+        end
         for _, f in ipairs(BD.MED.cures) do
             if names[(f:lower():gsub("[^%a]", ""))] and safe(function() return m[f] end, false) == true then
                 pcall(function() m[f] = false end)
                 pcall(function() StaticFindObject("/Script/Engine.Default__NetPushModelHelpers"):MarkPropertyDirty(m, FName(f)) end)
                 pcall(function() m["OnRep_" .. f](m) end)
-                log(("MED: joiner's item stopped %s on the host"):format(f:gsub("%?", "")))
+                -- 0 = cured, so the joiner's bar goes now and not when the amounts have stopped for a while
+                if f == "Infection?" then pcall(function() p:Client_UpdateInfectionUI(0.0) end) end
+                log(("MED: joiner's item stopped %s on the host"):format((f:gsub("%?", ""))))
             end
         end
     end)
@@ -7184,7 +7456,9 @@ BD.MED.hook = function()
         pcall(function() BD.MED.used(ctx:get(), info:get()) end)
     end)
     pcall(RegisterHook, "/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:Client_UpdateInfectionUI", function(ctx, v)
-        if not dnIsHost() and (tonumber(safe(function() return v:get() end, 0)) or 0) > 0 then BD.MED.infAt = os.clock() end
+        if dnIsHost() then return end
+        local n = tonumber(safe(function() return v:get() end, 0)) or 0
+        if n > 0 then BD.MED.infAt = os.clock() elseif BD.MED.infAt then BD.MED.infAt = -100 end
     end)
     log("MED: item hook -> " .. tostring(ok))
     return true
@@ -7642,7 +7916,15 @@ BD.GR.tick = function()
     local f = StaticFindObject("/Game/Blueprints/BP_PlayerCharacter.BP_PlayerCharacter_C:Grass")
     if not dnValid(f) then return end
     local now = f:GetFunctionFlags()
-    local want = dnIsHost() and (now | BD.GR.NET) or (now & ~BD.GR.NET)
+    -- Not before our own body is here: the game numbers a class's network calls the
+    -- first time that class comes in, and leaves out one without these flags. Every
+    -- number after it is then off by one, and the join is cut off as loading ends.
+    local off = false
+    if not dnIsHost() then
+        local p = safe(function() return dnLocalPC().Pawn end, nil)
+        off = dnValid(p) and safe(function() return p.Role end, 0) == 2 and className(p) == "BP_PlayerCharacter_C"
+    end
+    local want = off and (now & ~BD.GR.NET) or (now | BD.GR.NET)
     if now == want then return end
     f:SetFunctionFlags(want)
     log(("GR: grass call %X -> %X"):format(now, f:GetFunctionFlags()))
@@ -9030,10 +9312,36 @@ SL.readSpawn = function()
         return { on = pc.RespawnPointEnabled, X = l.X, Y = l.Y, Z = l.Z, rx = r.X, ry = r.Y, rz = r.Z, rw = r.W }
     end, nil)
 end
-SL.spawnRan = function(who)
+-- kept per joiner and world, so it's still there after they rejoin or the host
+-- loads a save
+SL.spawnPath = function(c)
+    local id = safe(function() return BD.PJ.idOf(c.Pawn) end, nil) or SL.ids[c:GetAddress()]
+    local slot = id and BD.PJ.W.slot()
+    return slot and CS.keepPath("sdmp_bed_" .. (id .. "_" .. slot):gsub("[^%w_-]", function(x) return ("%%%02X"):format(x:byte()) end) .. ".txt")
+end
+SL.ids = {}   -- controller -> player id, for when their body is gone
+SL.spawnOf = function(c)
+    local sp = SL.spawns[c:GetAddress()]
+    if sp then return sp end
+    local path = safe(function() return SL.spawnPath(c) end, nil)
+    local x, y, z = ((path and BD.PJ.W.read(path)) or ""):match("^(%-?[%d%.]+),(%-?[%d%.]+),(%-?[%d%.]+)")
+    if not x then return nil end
+    sp = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+    -- an older save or a new game may not have that bed
+    for _, cn in ipairs({ "Buildable_Bed_C", "Buildable_SleepingBag_C" }) do
+        for _, a in ipairs(safe(function() return FindAllOf(cn) end, nil) or {}) do
+            local l = dnValid(a) and safe(function() return a:K2_GetActorLocation() end, nil)
+            if l and (l.X - sp.X)^2 + (l.Y - sp.Y)^2 + (l.Z - sp.Z)^2 < 600^2 then return sp end
+        end
+    end
+    log("SL: a joiner's saved spawn point has no bed there now")
+end
+SL.spawnRan = function(who, set)
     local new, old = SL.readSpawn(), SL.hostSpawn
     if not new or not old then return end
-    if new.on == old.on and new.X == old.X and new.Y == old.Y and new.Z == old.Z then return end
+    -- "set": they picked it. At the bed the host uses too, nothing changes here,
+    -- and the joiner's choice was ignored (Alpha47400)
+    if not set and new.on == old.on and new.X == old.X and new.Y == old.Y and new.Z == old.Z then return end
     local pc = dnLocalPC()
     local ok, e = pcall(function()
         local t = pc.RespawnLoc
@@ -9043,16 +9351,21 @@ SL.spawnRan = function(who)
         pc.RespawnPointEnabled = old.on
     end)
     local c = safe(function() return who.Controller end, nil)
-    if dnValid(c) then SL.spawns[c:GetAddress()] = { X = new.X, Y = new.Y, Z = new.Z } end
+    if dnValid(c) then
+        SL.spawns[c:GetAddress()] = { X = new.X, Y = new.Y, Z = new.Z }
+        local path = safe(function() return SL.spawnPath(c) end, nil)
+        if path then pcall(BD.PJ.W.write, path, ("%.1f,%.1f,%.1f\n"):format(new.X, new.Y, new.Z)) end
+    end
     log(("SL: a joiner set their spawn point at %.0f,%.0f,%.0f, the host's is put back -> %s"):format(new.X, new.Y, new.Z, tostring(ok) .. (ok and "" or " " .. tostring(e):sub(1, 120))))
     if dnValid(c) then pcall(function() c:ClientMessage("|Your spawn point is set", FName(BD.NT.TYPE), 0.0) end) end
 end
-SL.tentRan = function(by)
+SL.tentRan = function(by, opt)
     if not dnIsHost() then return end
     local who = safe(function() return by:get() end, nil)
     if not dnValid(who) then return end
     local mine = safe(function() return who:IsLocallyControlled() end, true)
-    if mine then SL.hostSpawn = SL.readSpawn() else SL.spawnRan(who) end
+    if mine then SL.hostSpawn = SL.readSpawn()
+    else SL.spawnRan(who, opt and safe(function() return opt:get().TagName:ToString() end, "") == "Jig.InteractOptions.Option2") end
     for _, ms in ipairs({ 60, 300, 800 }) do
         gameDelay(ms, function() if mine then pcall(SL.lay) else pcall(SL.tentFor, who) end end)
     end
@@ -9092,7 +9405,7 @@ SL.bedHook = function()
     for _, c in ipairs(SL.BEDS) do
         local f = StaticFindObject(c)
         if dnValid(f) and SL.bedFn[c] ~= f:GetAddress() then
-            local ok = pcall(RegisterHook, c, function(_, _, by) pcall(SL.tentRan, by) end)
+            local ok = pcall(RegisterHook, c, function(_, opt, by) pcall(SL.tentRan, by, opt) end)
             if ok then SL.bedFn[c] = f:GetAddress(); log("SL: hooked " .. c:match("([%w_]+):")) end
         end
     end
@@ -9225,6 +9538,7 @@ DN.suicide = function(c)
             pcall(function() new:K2_DestroyActor() end)
         end
         log("DN: a joiner's suicide moved the host to a new body - put back " .. tostring(ok))
+        DN.oneHud(old)
     end
     local p = safe(function() return c.Pawn end, nil)
     if not dnValid(p) then return end
@@ -9847,6 +10161,34 @@ BD.crHook = function()
             BD.CR.last[o:GetAddress()] = { comp = safe(function() return comp:get() end, nil), idx = tonumber(safe(function() return idx:get() end, nil)), at = os.clock() }
         end
     end)
+    -- no room for the result: the game drops it, at the host's feet
+    local okd = pcall(RegisterHook, J .. "HandleServerFuncRequestCraftDrop", function(ctx, comp, idx)
+        local jig, c = ctx:get(), safe(function() return comp:get() end, nil)
+        local o = safe(function() return jig:GetOwner() end, nil)
+        local i = tonumber(safe(function() return idx:get() end, nil))
+        if not i or not dnValid(c) or not dnValid(o) or safe(function() return o:IsLocallyControlled() end, true) ~= false then return end
+        local tab = BD.CR.tab[o:GetAddress()]
+        local out = safe(function() return (tab and tab.comp == c:GetAddress() and tab.list or c.ItemsToCraft)[i + 1]["ItemToCraft_4_D2CE3CA74FD5DD913A8E86BB23414908"] end, nil)
+        local da, n = out and BD.CR.id(out), out and BD.CR.n(out) or 1
+        if not dnValid(da) then log("CR: a joiner crafted with full bags, can't tell what (recipe " .. i .. ")"); return end
+        local need, used = safe(function() return (tab and tab.comp == c:GetAddress() and tab.list or c.ItemsToCraft)[i + 1]["ItemsNeeded_8_03B3B6B348EE04631090FFB588341C30"] end, nil), {}
+        for k = 1, need and #need or 0 do
+            local w = BD.CR.id(need[k])
+            if dnValid(w) then used[w:GetAddress()] = true end
+        end
+        gameDelay(100, function()
+            local good, e = pcall(BD.addedFor, jig, da, n)
+            if not good then log("CR: " .. tostring(e):sub(1, 200)) end
+            -- this way of crafting doesn't tell the joiner what it used up
+            good, e = pcall(function()
+                for _, it in ipairs(BD.PJ.contents(o)) do
+                    if used[it.da:GetAddress()] then jig:CLIENT_UpdateCount(jig, it.g, it.n, { A = 0, B = 0, C = 0, D = 0 }) end
+                end
+            end)
+            if not good then log("CR: counts: " .. tostring(e):sub(1, 200)) end
+        end)
+    end)
+    if not okd then log("CR: no hook for crafting with full bags") end
     local ok2 = pcall(RegisterHook, J .. "ClientFuncItemCrafted", function(ctx, tmp, added, success)
         if dnIsHost() then return end
         local good = safe(function() return success:get() end, nil)
@@ -10263,7 +10605,9 @@ PJ.readMeta = function(id)
     local f = io.open(pjMetaPath(id), "r") or io.open(pjMetaPath(id) .. ".tmp", "r"); if not f then return nil end
     local m = {}
     for line in f:lines() do
-        local k, v = line:match("^([%w_]+)=(.*)$")
+        -- with the & of Hunger&ThirstComponent: without it a joiner came back with
+        -- hunger and thirst full every time (Mekutama)
+        local k, v = line:match("^([%w_&]+)=(.*)$")
         if k then m[k] = tonumber(v) or v end
     end
     f:close()
@@ -10437,7 +10781,7 @@ end
 -- emptied their pockets, had the host save and left within 30 s kept it all.
 -- So each world save also keeps the joiners as they are at that moment, and a
 -- joiner coming into a freshly loaded world gets the one that belongs to it.
-PJ.W = { live = {} }   -- live: already played in this world, their own save is the newest
+PJ.W = { live = {}, FRESH = "fresh=1\n" }   -- live: already played in this world, their own save is the newest
 PJ.W.slot = function()
     local L, out = StaticFindObject("/Script/EasyMultiSave.Default__EMSFunctionLibrary"), {}
     local pc = dnLocalPC()
@@ -10474,11 +10818,41 @@ PJ.W.ids = function(add)
     return l
 end
 -- host: a new world since the last look? Then nobody has played in it yet
-PJ.W.check = function()
-    local gm = safe(function() return FindFirstOf("BP_SurroundeadGameMode_C") end, nil)
-    local a = dnValid(gm) and gm:GetAddress()
-    if a and a ~= PJ.W.world then PJ.W.world, PJ.W.live, PJ.W.from = a, {}, PJ.W.slot() end
+-- Loading a save keeps the world and its game mode, and only takes the map out
+-- and puts it back. So "which world is this" is: which copy of the map. nil while
+-- there is none.
+PJ.W.key = function()
+    local now = os.clock()
+    if PJ.W.keyAt and now >= PJ.W.keyAt and now - PJ.W.keyAt < 1 then return PJ.W.keyIs end
+    local k = ""
+    for _, cn in ipairs({ "Landscape", "InstancedFoliageActor", "BP_SurroundeadGameState_C" }) do
+        local o = safe(function() return FindFirstOf(cn) end, nil)
+        if not dnValid(o) then k = nil; break end
+        k = k .. o:GetAddress() .. ":"
+    end
+    PJ.W.keyAt, PJ.W.keyIs = now, k
+    return k
 end
+PJ.W.check = function()
+    local a = PJ.W.key()
+    if (a or "out") == PJ.W.world or not (a or PJ.W.world) then return end
+    if PJ.W.world ~= "out" then
+        PJ.W.live, PJ.W.from = {}, nil
+        -- a joiner who was dead when the host loaded a save isn't any more: give
+        -- them their things as in that save, not a fresh start
+        for _, st in pairs(PJ.st) do st.died, st.kept, st.pawn, st.ready = false, nil, nil, false end
+    end
+    PJ.W.world, PJ.W.outAt = a or "out", os.clock()
+    if a then
+        PJ.W.from = PJ.W.slot()
+        -- New on the menu blanks the save's name, and it stays blank until the world is loaded from a save
+        local n = safe(function() return FindFirstOf("EMSObject").CurrentSaveGameName:ToString() end, nil)
+        PJ.W.new = n == ""
+        log(("PJ: this world is %s (save \"%s\")"):format(PJ.W.new and "brand new" or "from a save", tostring(PJ.W.from)))
+    end
+end
+-- the map is out (a save is loading): nobody's things can be read or given now
+PJ.W.out = function() return PJ.W.world == "out" and os.clock() - PJ.W.outAt < 40 end
 -- host: this joiner is about to get their things
 PJ.W.pick = function(id)
     if PJ.W.live[id] then return end
@@ -10486,9 +10860,23 @@ PJ.W.pick = function(id)
     local slot = PJ.W.slot()
     if not slot then return end
     local b = PJ.W.base(id, slot)
+    PJ.W.ids(id)
     local sav, txt = PJ.W.read(b .. ".sav"), PJ.W.read(b .. ".txt")
-    if not (sav and txt) or txt == PJ.W.read(pjMetaPath(id)) then return end
     local cur, curT = PJ.W.read(PJ.W.sav(id)), PJ.W.read(pjMetaPath(id))
+    -- Their first time in a new game: start fresh, like the host. They came in
+    -- with everything from the host's last world (ShariDC). What they had is kept:
+    -- each save since 0.1.24 has its own copy, and worlds older than that get ".old".
+    local old = PJ.W.base(id, "old world")
+    if PJ.W.new or txt == PJ.W.FRESH then
+        if cur and curT and not PJ.W.read(old .. ".txt") then PJ.W.write(old .. ".sav", cur); PJ.W.write(old .. ".txt", curT) end
+        for _, f in ipairs({ PJ.W.sav(id) or "", pjMetaPath(id), pjMetaPath(id) .. ".tmp" }) do os.remove(f) end
+        log(("PJ: a new game - %s starts fresh (had %s items in another world)"):format(id, (curT or ""):match("items=(%d+)") or "no"))
+        return
+    end
+    if not (sav and txt) then
+        sav, txt = PJ.W.read(old .. ".sav"), PJ.W.read(old .. ".txt")
+    end
+    if not (sav and txt) or txt == curT then return end
     -- keep what they had, in case anyone wants it back
     if cur then PJ.W.write(b .. "_before.sav", cur) end
     if curT then PJ.W.write(b .. "_before.txt", curT) end
@@ -10514,6 +10902,10 @@ PJ.W.saved = function(slot)
     for id in pairs(PJ.W.live) do PJ.W.ids(id) end
     for id in pairs(PJ.W.ids()) do
         local to, sav, txt = PJ.W.base(id, slot)
+        if not PJ.W.live[id] and (PJ.W.new or (PJ.W.from and PJ.W.read(PJ.W.base(id, PJ.W.from) .. ".txt") == PJ.W.FRESH)) then
+            os.remove(to .. ".sav")   -- hasn't been in this world yet: nothing from an older one with this name
+            PJ.W.write(to .. ".txt", PJ.W.FRESH)
+        end
         if PJ.W.live[id] then
             sav, txt = PJ.W.read(PJ.W.sav(id)), PJ.W.read(pjMetaPath(id))
         elseif PJ.W.from and PJ.W.from ~= slot then   -- not here today: same as in the save this world came from
@@ -10772,6 +11164,7 @@ PJ.hostTick = function()
     PJ.W.hook()
     if not dnCoop() then return end
     PJ.W.check()
+    if PJ.W.out() then return end
     local now = os.clock()
     local bodies = {}
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
@@ -10896,8 +11289,9 @@ PJ.hostTick = function()
                         end)
                     end
                 elseif st.ready and not DN.isDown(p) and (now - (st.lastSave or 0) >= 30
-                       or (now - (st.lastSave or 0) >= 5 and st.cnt ~= PJ.itemCount(p))) then   -- something came or went: they may leave any moment
-                    st.lastSave, st.cnt = now, PJ.itemCount(p)
+                       or (now - (st.lastSave or 0) >= 5 and (st.cnt ~= PJ.itemCount(p)   -- something came or went: they may leave any moment
+                           or (dnHealth(p) or 100) < (st.hp or 0) - 10))) then   -- hurt: leaving doesn't heal
+                    st.lastSave, st.cnt, st.hp = now, PJ.itemCount(p), dnHealth(p)
                     local ok, why, items = PJ.save(p, id)
                     if not PJ.said[id] or PJ.said[id] ~= items or not ok then
                         PJ.said[id] = items
@@ -10916,13 +11310,17 @@ end
 -- so note where each joiner stands and save them just before it, and the
 -- serving step puts them straight back (DN.back).
 DN.back = {}
+DN.placed = {}   -- joiner's controller -> the body that was put in its place
 DN.keepJoiners = function(save)
     local now = os.clock()
     for _, p in ipairs(safe(function() return FindAllOf("BP_PlayerCharacter_C") end, nil) or {}) do
         local c = dnValid(p) and safe(function() return p.Controller end, nil)
         if dnValid(c) and not safe(function() return c:IsLocalController() end, true) and not safe(function() return p["PlayerDead?"] end, true) then
             local l = safe(function() return p:K2_GetActorLocation() end, nil)
-            if l and math.abs(l.X) + math.abs(l.Y) > 1000 then
+            -- not a body that only just appeared: it stands at a random start point
+            -- until it's put by the host, and noting that spot put them back there
+            -- (Alpha47400: both died, the joiner came back somewhere random)
+            if l and math.abs(l.X) + math.abs(l.Y) > 1000 and DN.placed[c:GetAddress()] == p:GetAddress() then
                 DN.back[c:GetAddress()] = { X = l.X, Y = l.Y, Z = l.Z, t = now, rot = safe(function() return p:K2_GetActorRotation() end, nil) }
             end
             if save and PJ.enabled and not DN.isDown(p) then
@@ -11710,9 +12108,10 @@ do
             if not ok then alog("PJ RESULT: FAIL couldn't save"); z.t = 200 end
         elseif z.savedAt and z.t == z.savedAt + 2 then
             PJ.testReconnect = true
-            DN.allowKill[cp:GetAddress()] = true
+            -- the way a joiner really dies: a bare hit skips the code that gives the
+            -- host their body back, and the joiner then waited for a "dead" host
             pcall(function() cp.bCanBeDamaged = true end)
-            pcall(function() StaticFindObject("/Script/Engine.Default__GameplayStatics"):ApplyDamage(cp, 1000.0, nil, nil, nil) end)
+            pcall(DN.bleedOut, cp:GetAddress(), { p = cp })
             alog("PJ: joiner killed to get a fresh body")
         elseif z.savedAt and z.t > z.savedAt + 3 and z.t < 90 and not z.done then
             for _, p in ipairs(FindAllOf("BP_PlayerCharacter_C") or {}) do
@@ -14191,6 +14590,22 @@ do
 
     -- where it's safe to put a joiner: next to a live host, or the last place
     -- a live host stood
+    -- a joiner's new body after they died
+    A.freshBody = function(c, key, np)
+        -- a fresh body sits at 0 health until a save loads into it (none
+        -- will for a joiner), and its PlayerState still says "down"
+        if np and safe(function() return np:IsValid() end, false) then
+            pcall(function()
+                local mc = np.MedicalComponent
+                local mx = safe(function() return mc.MaxHealth end, 100) or 100
+                mc.Health = mx
+                np:SendHealthToClient(mx)
+            end)
+            pcall(dnPublish, np, 0)
+        end
+        local sp = safe(function() return SL.spawnOf(c) end, nil)   -- they set a spawn point at a bed
+        if sp then DN.back[key] = { X = sp.X, Y = sp.Y, Z = sp.Z, t = os.clock() + 60, bed = true } end
+    end
     A.hostSpot = function()
         local hp = myPawn()
         if hp and not safe(function() return hp["PlayerDead?"] end, false) then
@@ -14403,6 +14818,47 @@ do
                 end
                 A.dpSet = true
             end
+            -- The host loaded a save (or went to another map) with joiners still
+            -- connected: where they stood or died belongs to the old world. Put
+            -- back there, far from the host, a joiner fell through ground that
+            -- wasn't loaded and saw only black (Mekutama).
+            pcall(PJ.W.check)
+            local ga = PJ.W.key()
+            if (ga or "out") ~= A.gmAt and (ga or A.gmAt) then
+                if A.gmAt and A.gmAt ~= "out" then
+                    alog("the host is loading another world - forgetting where the joiners were")
+                    A.handled, A.dead, A.lostBody, A.fall = {}, {}, {}, {}
+                    A.seen = {}
+                    DN.back, DN.placed, SL.spawns = {}, {}, {}
+                    A.lastSpot = nil
+                end
+                A.gmAt, A.outAt = ga or "out", os.clock()
+            end
+            -- no new bodies while there's no ground (some maps have none of what
+            -- PJ.W.key looks for: not for ever)
+            if A.gmAt == "out" and os.clock() - A.outAt < 40 then return end
+            -- nobody falls this fast for 3 s: the ground under them wasn't there yet
+            A.fall = A.fall or {}
+            for _, c in ipairs(listControllers()) do
+                local k = safe(function() return c:GetAddress() end, nil)
+                local fp = k and not safe(function() return c:IsLocalController() end, true) and safe(function() return c.Pawn end, nil)
+                if dnValid(fp) then
+                    local vz = safe(function() return fp:GetVelocity().Z end, 0)
+                    local z = safe(function() return fp:K2_GetActorLocation().Z end, 0)
+                    local n = (vz < -3000 or z < -50000) and (A.fall[k] or 0) + 1 or 0
+                    A.fall[k] = n
+                    local hl, rot = A.hostSpot()
+                    if n >= 3 and n % 3 == 0 and hl then
+                        alog(("a joiner was falling through the world (z %.0f) - put next to the host -> %s"):format(z, tostring((A.putByHost(fp, hl, rot)))))
+                    end
+                end
+            end
+            -- a new controller can get the address of one that left
+            local here = {}
+            for _, c in ipairs(listControllers()) do here[safe(function() return c:GetAddress() end, 0)] = true end
+            for _, t in ipairs({ A.handled or {}, A.seen, SL.spawns, SL.ids, DN.placed }) do
+                for k in pairs(t) do if not here[k] then t[k] = nil end end
+            end
             for _, c in ipairs(listControllers()) do
                 local key = safe(function() return c:GetAddress() end, nil)
                 local p = safe(function() return c.Pawn end, nil)
@@ -14410,12 +14866,19 @@ do
                 -- restarting it here put the host in a fresh body behind its own
                 -- death screen (whose Respawn buttons then did nothing)
                 if safe(function() return c:IsLocalController() end, true) then key = nil end
+                if key and p and p:IsValid() and not SL.ids[key] then SL.ids[key] = safe(function() return (PJ.idOf(p)) end, nil) end
                 if key and not (p and p:IsValid()) then
                     A.seen[key] = (A.seen[key] or 0) + 1
                     local n = A.seen[key]
                     local back = DN.back[key] and n >= 1 and n <= 4   -- the host's respawn took their body
-                    if back and A.handled then A.handled[key] = nil end
-                    if back or (n >= 8 and n % 5 == 3 and n <= 60) then
+                    -- Both died and the host respawned first: that deletes the joiner's
+                    -- body before their 10 s are up. They got a new one 8 s later and
+                    -- were left where the map starts (Alpha47400's "random spawn").
+                    local had = not back and (A.handled or {})[key]
+                    if (back or had) and A.handled then A.handled[key] = nil end
+                    if had then A.lostBody = A.lostBody or {}; A.lostBody[key] = true end
+                    local lost = (A.lostBody or {})[key]
+                    if back or (lost and n >= 2 and n <= 5) or (n >= 8 and n % 5 == 3 and n <= 60) then
                         local ok, err = pcall(function() c:ServerRestartPlayer() end)
                         local p2 = safe(function() return c.Pawn end, nil)
                         if not (p2 and safe(function() return p2:IsValid() end, false)) and gm and safe(function() return gm:IsValid() end, false) then
@@ -14424,7 +14887,10 @@ do
                         end
                         alog(("joiner pawnless %ds: ServerRestartPlayer -> %s, pawn=%s"):format(
                             n, ok and "ok" or tostring(err), (p2 and p2:IsValid()) and className(p2) or "none"))
-                        if p2 and p2:IsValid() then netPerf() end
+                        if p2 and p2:IsValid() then
+                            netPerf()
+                            if lost then A.lostBody[key] = nil; A.freshBody(c, key, p2) end
+                        end
                     end
                 elseif key and p and p:IsValid() and not (A.handled or {})[key]
                        and safe(function() return c:IsLocalController() end, true) == false then
@@ -14456,6 +14922,7 @@ do
                     else
                         alog("no safe spot by the host yet - joiner stays where it spawned")
                     end
+                    DN.placed[key] = safe(function() return p:GetAddress() end, nil)
                     if (A.test == "zombie" or A.test == "downed" or A.test == "door" or A.test == "persist" or A.test == "well" or A.test == "loot" or A.test == "build" or A.test == "pick" or A.test == "combat" or A.test == "vehicle" or A.test == "skills" or A.test == "cloth" or A.test == "quest" or A.test == "apart" or A.test == "walk" or A.test == "bunker") and not A.ztest then
                         A.ztest = { p = p, t = 0 }
                     elseif not A.play then
@@ -14492,26 +14959,24 @@ do
                    and safe(function() return rp["PlayerDead?"] end, false) == true then
                     A.dead[key] = (A.dead[key] or 0) + 1
                     if A.dead[key] == 1 then alog("joiner died - respawning them in 10s") end
-                    if A.dead[key] >= 10 then
+                    -- The host is dead too: wait for them, or the joiner comes back among
+                    -- what killed them both and the host respawns somewhere else
+                    local hp = myPawn()
+                    local wait = A.dead[key] >= 9 and A.dead[key] < 40
+                        and (not dnValid(hp) or safe(function() return hp["PlayerDead?"] end, false) == true)
+                        and not safe(function() return SL.spawnOf(c) end, nil)
+                    if wait and A.dead[key] == 9 then
+                        alog("the host is dead too - the joiner waits for them, 30s at most")
+                        pcall(function() c:ClientMessage("|Waiting for the host to respawn", FName(BD.NT.TYPE), 0.0) end)
+                    end
+                    if A.dead[key] >= 10 and not wait then
                         A.dead[key] = nil
                         pcall(function() c:UnPossess() end)
                         local ok, err = pcall(function() gm:RestartPlayer(c) end)
                         local np = safe(function() return c.Pawn end, nil)
                         alog(("respawned joiner: RestartPlayer -> %s, pawn=%s"):format(ok and "ok" or tostring(err),
                             (np and safe(function() return np:IsValid() end, false)) and className(np) or "none"))
-                        -- a fresh body sits at 0 health until a save loads into it (none
-                        -- will for a joiner), and its PlayerState still says "down"
-                        if np and safe(function() return np:IsValid() end, false) then
-                            pcall(function()
-                                local mc = np.MedicalComponent
-                                local mx = safe(function() return mc.MaxHealth end, 100) or 100
-                                mc.Health = mx
-                                np:SendHealthToClient(mx)
-                            end)
-                            pcall(dnPublish, np, 0)
-                        end
-                        local sp = SL.spawns[key]   -- they set a spawn point at a bed
-                        if sp then DN.back[key] = { X = sp.X, Y = sp.Y, Z = sp.Z, t = os.clock() + 60, bed = true } end
+                        A.freshBody(c, key, np)
                         if A.handled then A.handled[key] = nil end   -- move the new body next to the host
                         if A.seen then A.seen[key] = 0 end
                     end
@@ -14620,6 +15085,8 @@ do
                 -- with exactly this error. With async net loading off it just
                 -- resolves to null instead.
                 console("net.AllowAsyncLoading 0")
+                CS.big = nil
+                pcall(CS.bigMsg)
                 A.noClientNav()
                 alog("on Entry map, old world released - connecting")
                 A.step, A.t = "connect", 0
@@ -14661,6 +15128,10 @@ do
             local p = myPawn()
             local role = ROLE[safe(function() return p.Role end, -1)] or "?"
             alog("have pawn " .. className(p) .. " role=" .. role)
+            if A.play and not p then   -- gone again already: calling into a closing world crashes the game
+                A.step, A.t = "playing", 0
+                return
+            end
             -- the client's main menu never closes on its own; take it down
             -- rather than clicking Continue, which runs the client's own
             -- save-load flow
@@ -14828,10 +15299,21 @@ do
             local nd = dnValid(w) and safe(function() return w.NetDriver end, nil)
             local connected = dnValid(nd) and safe(function() return nd.ServerConnection end, nil)
             if dnValid(connected) then A.off = 0 else A.off = (A.off or 0) + 1 end
-            if A.off >= 5 then
-                A.off, A.lost = 0, 0
-                alog("lost the host - rejoining")
-                pcall(dnNotify, "The host changed maps - rejoining...", myPawn() or UEHelpers.GetPlayerController())
+            -- The host loaded a save: the game takes the map out and puts it back
+            -- here as well, but the sky and the rest that comes from the host don't
+            -- come back. Black screen, and a fall through the missing ground, until
+            -- they left and joined again (Mekutama). Do that now.
+            local wk = dnValid(connected) and (PJ.W.key() or "gone")
+            if wk then   -- (one look without a sky can be a hiccup)
+                if dnValid(safe(function() return FindFirstOf("Ultra_Dynamic_Sky_C") end, nil)) then A.dark = 0 else A.dark = (A.dark or 0) + 1 end
+                if A.dark >= 3 then wk = "gone" end
+            end
+            local moved = wk and A.home and wk ~= A.home
+            if A.t <= 3 then A.home = nil elseif not A.home and wk and wk ~= "gone" then A.home = wk end
+            if A.off >= 5 or moved then
+                A.off, A.lost, A.home = 0, 0, nil
+                alog(moved and "the host loaded another world - rejoining" or "lost the host - rejoining")
+                pcall(dnNotify, moved and "The host loaded a save - rejoining..." or "The host changed maps - rejoining...", myPawn() or UEHelpers.GetPlayerController())
                 A.rejoin = true
                 console("open /Engine/Maps/Entry")
                 A.step, A.t = "entry", 0
