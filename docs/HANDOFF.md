@@ -2160,3 +2160,26 @@ inp.ps1: `click` ignores its position, use `move:x,y;click`.
 - **Fall before the ground is there**: landing took 70 health. No damage now (90 -> 90).
 - **Health after joining**: the host had 30, the joiner's screen said 100. Sent again 3, 8 and 15 s after the load; HUD shows 90 of 90.
 - Not tested: host loading another save or starting New Game from that menu, three players, Steam invites with a host in the menu.
+
+### "Weapon muzzle blocked" for the joiner, again (ShariDC, 0.1.30, 2027-01-01)
+
+- Report: XM250, Colonel's Revenge and Survivor say "muzzle blocked" when aiming,
+  with and without an ACOG; Marksman's Legacy is fine. Joiner only.
+- The game's check is `WeaponWallTrace` (pawn, every 0.2 s, only while aiming): a
+  line from the gun's `ShootingPoint` to `Muzzle`, types static/dynamic/vehicle,
+  ignoring only the pawn itself. Anything worn that is solid can be hit.
+- In the joiner's own game worn things (`BP_*Pickup_C` attached to the pawn:
+  backpack, guns on the back, knife) keep collision 3. `BD.WS.tick` only switched
+  off the gun in the hand. Now `BD.WS.worn` does all of them, every second.
+- Recreated ONE way: gun in hand, then put on the Large Black Military Backpack
+  (Shari picked that one up). The held gun then sits in its back socket
+  (`SecondaryWeaponBackpack`), and the line goes through the bag. Fixed: same
+  steps, no block; bag off and on again works; a real wall still blocks.
+- NOT recreated: a normally drawn gun. Tried the XM250 and Colonel's Revenge bare
+  and with parts, third and first person, auto scope, after a rejoin, with a
+  Marksman's Legacy on the back. So Shari may have another cause.
+  `BD.WS.why` logs "WPN: aiming X (socket) is blocked by Y" (15 lines at most).
+- Seen, not fixed: after putting on a bag the held gun stays on the back until it
+  is drawn again (not checked if single player does that too).
+- The well test drank before the joiner's save was loaded, which puts the saved
+  thirst back; it now waits for the load.

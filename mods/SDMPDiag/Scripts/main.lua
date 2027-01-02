@@ -6647,6 +6647,41 @@ BD.WS.answer = function(ctx, tag, found, lo, hi)
     local v = t and t[(tag:get().TagName:ToString():gsub("^Jig%.Stat%.", ""))]
     if v then found:set(true); lo:set(v); hi:set(v) end
 end
+-- joiner: what they wear (backpack, guns on the back, knife) is solid too in
+-- their own game, and the wall check finds it: with a big backpack just put on
+-- and a gun in hand, aiming said "weapon muzzle blocked" in the open.
+BD.WS.worn = function(me)
+    local at = {}
+    me:GetAttachedActors(at, true, false)
+    for _, v in pairs(at) do
+        local o = safe(function() return v:get() end, v)
+        local root = dnValid(o) and className(o):find("Pickup_C$") and safe(function() return o:K2_GetRootComponent() end, nil)
+        if root and dnValid(root) and (safe(function() return root:GetCollisionEnabled() end, 0) or 0) ~= 0 then
+            local ok = pcall(function() root:SetCollisionEnabled(0) end)
+            BD.WS.wornN = (BD.WS.wornN or 0) + 1
+            if BD.WS.wornN <= 12 then log(("WPN: %s on my body can't block my gun now -> %s"):format(className(o), tostring(ok))) end
+        end
+    end
+end
+-- joiner: still blocked while aiming? Write down by what (the game's own line,
+-- from the gun's ShootingPoint to its Muzzle), so a player's log has the answer
+BD.WS.why = function(me, w)
+    if (BD.WS.whyN or 0) >= 15 or not (me["IsADS?"] and me["PlayerNearWall?"]) then return end
+    local r = w:K2_GetRootComponent()
+    local a, b, hit = r:GetSocketLocation(FName("ShootingPoint")), r:GetSocketLocation(FName("Muzzle")), {}
+    local f = me:GetControlRotation()
+    local y, q = math.rad(f.Yaw), math.rad(f.Pitch)
+    local res = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):LineTraceSingleForObjects(me, { X = a.X, Y = a.Y, Z = a.Z },
+        { X = b.X + math.cos(y) * math.cos(q), Y = b.Y + math.sin(y) * math.cos(q), Z = b.Z + math.sin(q) }, { 0, 1, 4 }, false, {}, 0, hit, true,
+        { R = 1.0, G = 0.0, B = 0.0, A = 1.0 }, { R = 0.0, G = 1.0, B = 0.0, A = 1.0 }, 0.0)
+    local c = res and safe(function() return hit.Component:Get() end, nil)
+    local o = c and dnValid(c) and safe(function() return c:GetOwner() end, nil)
+    local what = not res and "nothing" or ((o and dnValid(o) and className(o) or "?") .. "." .. (c and dnValid(c) and c:GetFName():ToString() or "?"))
+    local sig = className(w) .. what
+    if sig == BD.WS.whySig then return end
+    BD.WS.whySig, BD.WS.whyN = sig, (BD.WS.whyN or 0) + 1
+    log(("WPN: aiming %s (%s) is blocked by %s"):format(className(w), safe(function() return w:GetAttachParentSocketName():ToString() end, "?"), what))
+end
 BD.WS.tick = function()
     for _, p in ipairs(BD.WS.cls) do
         if not BD.WS.hooked[p] and dnValid(StaticFindObject(p)) then
@@ -6680,10 +6715,14 @@ BD.WS.tick = function()
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if not (dnValid(me) and className(me) == "BP_PlayerCharacter_C") then return end
+    local good, e = pcall(BD.WS.worn, me)
+    if not good and not BD.WS.wornErr then BD.WS.wornErr = true; log("WPN: worn error " .. tostring(e):sub(1, 160)) end
     local a = {}
     if not pcall(function() me:GetCurrentActiveWeapon(a) end) then return end
     local w = a.EquippedWeapon
     if not dnValid(w) then return end
+    good, e = pcall(BD.WS.why, me, w)
+    if not good and not BD.WS.whyErr then BD.WS.whyErr = true; log("WPN: blocked-by error " .. tostring(e):sub(1, 160)) end
     local root = safe(function() return w:K2_GetRootComponent() end, nil)
     if dnValid(root) and (safe(function() return root:GetCollisionEnabled() end, 0) or 0) ~= 0 then
         local ok = pcall(function() root:SetCollisionEnabled(0) end)
