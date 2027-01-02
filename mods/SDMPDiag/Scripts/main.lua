@@ -4612,7 +4612,7 @@ end
 -- with the old numbers: the host seemed to take no damage and never got hungry,
 -- and the hotbar was a blur of two (Mekutama, after a joiner's Suicide).
 DN.oneHud = function(me)
-    for _, t in ipairs({ 300, 2000, 6000 }) do gameDelay(t, function() pcall(RS.oldUI, me) end) end
+    for _, t in ipairs({ 300, 2000, 6000 }) do gameDelay(t, function() if dnValid(me) then pcall(RS.oldUI, me) end end) end
 end
 local function joinerRespawnSweep()
     RS.t = RS.t + 0.25
@@ -4639,7 +4639,7 @@ local function joinerRespawnSweep()
         pcall(function() pc.bShowMouseCursor = false end)
         pcall(fixInput2)
         pcall(buildUI)
-        for _, t in ipairs({ 200, 1500, 5000 }) do gameDelay(t, function() pcall(RS.oldUI, me) end) end
+        for _, t in ipairs({ 200, 1500, 5000 }) do gameDelay(t, function() if dnValid(me) then pcall(RS.oldUI, me) end end) end
         gameDelay(1500, function() pcall(dnNotify, "You're back - next to your partner", me) end)
         -- the new HUD says level 1 until the next level-up: show the real one
         gameDelay(3000, function()
@@ -6025,15 +6025,58 @@ BD.GH.tick = function()
         bdForward(me, jig, { A = BD.GH.TAG, B = q[i].g.A, C = q[i].g.B, D = 0 })
     end
 end
--- host: does this joiner have the item?
+-- host: does this joiner have the item? Reading every item takes the host about
+-- 0.3 ms each, and it was done again for each of the 4 questions: with a full bag
+-- the host's game stood still for a moment, over and over while the joiner was in
+-- (HoldShiftMike). Read only the ids, a few per frame, once for all the questions.
 BD.GH.rx = function(who, u)
-    local jig = dnValid(who) and safe(function() return who.BP_JigMultiplayer end, nil)
-    if not dnValid(jig) then return end
-    local items = BD.PJ.itemsOf(jig)
-    if #items == 0 then return end   -- not loaded yet
-    for _, it in ipairs(items) do if it.g.A == u.B and it.g.B == u.C then return end end
-    local pc = safe(function() return who.Controller end, nil)
-    if dnValid(pc) then pc:ClientMessage(u.B .. "," .. u.C, FName(BD.GH.TYPE), 0.0) end
+    local q = BD.GH.q or {}; BD.GH.q = q
+    q[#q + 1] = { who = who, at = who:GetAddress(), A = u.B, B = u.C, t = os.clock() }
+    if BD.GH.busy and os.clock() - BD.GH.busy < 5 then return end
+    BD.GH.busy = os.clock()
+    gameLoop(1, function()
+        local ok, done = pcall(BD.GH.step)
+        if not ok then BD.GH.scan = nil; table.remove(BD.GH.q, 1); log("GH: " .. tostring(done):sub(1, 150)) end
+        if (ok and done) or #BD.GH.q == 0 then BD.GH.busy, BD.GH.scan = nil, nil; return true end
+        BD.GH.busy = os.clock()
+    end)
+end
+BD.GH.step = function()
+    local sc, q = BD.GH.scan, BD.GH.q
+    if not sc then
+        if #q == 0 then return true end
+        sc = { who = q[1].who, at = q[1].at, t = os.clock(), c = 1, k = 1, ids = {}, n = 0 }; BD.GH.scan = sc
+    end
+    local jig = dnValid(sc.who) and safe(function() return sc.who.BP_JigMultiplayer end, nil)
+    local mc = dnValid(jig) and safe(function() return jig.MainJigContainers end, nil)
+    local left = 12
+    while mc and left > 0 and sc.c <= #mc do
+        local items = safe(function() return mc[sc.c]["ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B"] end, nil)
+        if items and sc.k <= #items then
+            local it = safe(function() return items[sc.k]:get() end, nil) or items[sc.k]
+            local g = bdGuid(safe(function() return it["UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68"] end, nil) or {})
+            sc.ids[g.A .. "," .. g.B] = true
+            sc.n, sc.k, left = sc.n + 1, sc.k + 1, left - 1
+        else
+            sc.c, sc.k = sc.c + 1, 1
+        end
+    end
+    if mc and sc.c <= #mc then return false end
+    -- all read: answer what was asked about this joiner before we started
+    local rest, full = {}, nil
+    for _, e in ipairs(q) do
+        if e.at ~= sc.at or e.t > sc.t then rest[#rest + 1] = e
+        elseif mc and sc.n > 0 and not sc.ids[e.A .. "," .. e.B] then
+            -- it may have been moved while we read: look at all of it at once
+            full = full or BD.PJ.itemsOf(jig)
+            local has = #full == 0
+            for _, it in ipairs(full) do if it.g.A == e.A and it.g.B == e.B then has = true; break end end
+            local pc = safe(function() return sc.who.Controller end, nil)
+            if not has and dnValid(pc) then pc:ClientMessage(e.A .. "," .. e.B, FName(BD.GH.TYPE), 0.0) end
+        end
+    end
+    BD.GH.q, BD.GH.scan = rest, nil
+    return #rest == 0
 end
 BD.GH.gone = function(key)
     local r = BD.GH.seen[key]
@@ -15892,6 +15935,10 @@ do
         A.role, A.play, A.auto, A.quit, A.test = role, true, false, false, nil
         A.joinAddr = addr
         CS.leaving = nil
+        -- nothing from an earlier game in this session: the old world's name made a
+        -- joiner who came back after quitting think the host had loaded another one,
+        -- and travelling again in the middle of joining crashed the game
+        A.home, A.off, A.lost, A.dark, A.rejoin, A.offMap = nil, nil, nil, nil, nil, nil
         if role == "host" then
             A.useSteam = (A.cfg.connection or "ip"):lower() == "steam"
             if A.useSteam and not A.steamUp() then
