@@ -12449,6 +12449,9 @@ do
         local z = A.ztest
         z.t = z.t + 1
         local hp, cp = myPawn(), z.p
+        -- their saved thirst is loaded over what they drank (it failed on that, and
+        -- passed on it too, with a save that had more): drink after the load
+        if z.t == 8 and (z.hold or 0) < 40 and not (PJ.loaded or {})[cp:GetAddress()] then z.hold = (z.hold or 0) + 1; z.t = 7; return end
         if z.t == 4 then
             local best, bd = nil, 1e18
             local hl = safe(function() return hp:K2_GetActorLocation() end, nil)
