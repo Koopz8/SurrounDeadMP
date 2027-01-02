@@ -2144,3 +2144,19 @@ ServerRestartPlayer" for a while after a joiner leaves (also in Mike's log): see
 inp.ps1: `click` ignores its position, use `move:x,y;click`.
 - **All 15 tests pass on 80194c0** (suite-20270101-145336, 2:54-3:28 PM Pacific): laptop, filter, bag spot and quit fixes included, so they
   break nothing those tests cover. The suite doesn't test those fixes themselves. Mason OK'd full suites for this and later versions.
+
+### Evening of Jan 1 (two-game sessions, real clicks; not released)
+- **Joining again after quitting** crashed the joiner: `A.home` still named the old world, so the mod travelled again 1 s after
+  joining. `startPlay` now clears it (and the other leftovers). F8 after a quit: 15 of 15 items, level 14, both games.
+- **Mike's dip**, likely cause: `BD.GH.rx` read every item of the joiner (~0.33 ms each) for each of up to 4 questions in one frame.
+  40 ms with 30 items; Shari has 120-196. Now ids only, 12 a frame, once for all the questions. Gone from the long frames; still
+  answers a made-up id. Not confirmed on Mike's PC, and no clean fps numbers (RoMMO tests were using the CPU). `PJ.save` is 6 ms.
+- **Laptop, filter, bag spot**: all work. Laptop: used up, quest on both. Tablet on a filter: 30 -> 100 in both games, in the bag and
+  in a worn mask (drop it on the filter's own slot; on the mask itself the game doesn't take it). Forced overlap: moved, 40 = 40 items.
+- **Host quits to the main menu with a joiner in**: (1) the joiner's new body took the mouse, none of the menu's buttons worked:
+  `DN.menuMouse` gives it back. (2) The joiner sat on a black screen, also after Continue. The menu is a level with its own Landscape,
+  so `PJ.W.key` is nil there now (`PJ.W.menu`). The host tells joiners "menu" / "ready" (ClientMessage type SDMPWorld), and they join again
+  as it leaves the menu. Staying connected while the world comes in crashed the joiner. Tested with 1 and 2 minutes in the menu.
+- **Fall before the ground is there**: landing took 70 health. No damage now (90 -> 90).
+- **Health after joining**: the host had 30, the joiner's screen said 100. Sent again 3, 8 and 15 s after the load; HUD shows 90 of 90.
+- Not tested: host loading another save or starting New Game from that menu, three players, Steam invites with a host in the menu.

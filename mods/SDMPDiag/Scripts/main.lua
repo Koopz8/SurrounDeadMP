@@ -5931,7 +5931,7 @@ end
 BD.addTook = {}
 -- "'Water Bottle' filled" for a joiner's bottle came up on the host's screen:
 -- the well shows it to player 0. Take it off there and send its words along.
-BD.NT = { TYPE = "SDMPNote", ICON = "T_WaterJug_256x256", MSG = "Message_6_EED8ECA340EFC5752E4CA6B7B32FABBE", PIC = "Icon_10_3D6D915A4220ED87F516EA92332632BD" }
+BD.NT = { TYPE = "SDMPNote", WORLD = "SDMPWorld", ICON = "T_WaterJug_256x256", MSG = "Message_6_EED8ECA340EFC5752E4CA6B7B32FABBE", PIC = "Icon_10_3D6D915A4220ED87F516EA92332632BD" }
 BD.NT.pass = function(who)
     local pc = dnValid(who) and safe(function() return who.Controller end, nil)
     if not dnValid(pc) then return end
@@ -5962,6 +5962,10 @@ BD.NT.hook = function()
             if ty == BD.GH.TYPE then
                 local key = str:get():ToString()
                 gameDelay(1, function() local ok, e = pcall(BD.GH.gone, key); if not ok then log("GH: " .. tostring(e):sub(1, 150)) end end)
+                return
+            end
+            if ty == BD.NT.WORLD then   -- the host: in the main menu / a world is ready
+                if str:get():ToString() == "menu" then CS.menuAt, CS.worldAt = os.clock(), nil else CS.worldAt, CS.menuAt = os.clock(), nil end
                 return
             end
             if ty ~= BD.NT.TYPE then return end
@@ -6024,6 +6028,18 @@ BD.GH.tick = function()
         q[i].asked = now
         bdForward(me, jig, { A = BD.GH.TAG, B = q[i].g.A, C = q[i].g.B, D = 0 })
     end
+end
+-- joiner: is the host in the main menu? Says so on the screen now and then
+CS.menuWait = function()
+    local now = os.clock()
+    if not CS.menuAt or now - CS.menuAt > 25 then return false end
+    if now - (CS.menuSaid or -99) > 12 then
+        if not CS.menuSaid then log("LN: the host is in the main menu - waiting for their world") end
+        CS.menuSaid = now
+        local pc = dnLocalPC()
+        pcall(dnNotify, "The host is in the main menu - waiting", safe(function() return pc.Pawn end, nil) or pc, 8.0)
+    end
+    return true
 end
 -- host: does this joiner have the item? Reading every item takes the host about
 -- 0.3 ms each, and it was done again for each of the 4 questions: with a full bag
@@ -11036,7 +11052,9 @@ PJ.W.key = function()
     local k = ""
     for _, cn in ipairs({ "Landscape", "InstancedFoliageActor", "BP_SurroundeadGameState_C" }) do
         local o = safe(function() return FindFirstOf(cn) end, nil)
-        if not dnValid(o) then k = nil; break end
+        -- the main menu is a level with a landscape of its own: no world to play in
+        if cn == "Landscape" then PJ.W.menu = dnValid(o) and safe(function() return o:GetFullName() end, ""):find("/MainMenu", 1, true) ~= nil end
+        if not dnValid(o) or PJ.W.menu then k = nil; break end
         k = k .. o:GetAddress() .. ":"
     end
     PJ.W.keyAt, PJ.W.keyIs = now, k
@@ -11061,7 +11079,7 @@ PJ.W.check = function()
     end
 end
 -- the map is out (a save is loading): nobody's things can be read or given now
-PJ.W.out = function() return PJ.W.world == "out" and os.clock() - PJ.W.outAt < 40 end
+PJ.W.out = function() return PJ.W.world == "out" and (PJ.W.menu or os.clock() - PJ.W.outAt < 40) end
 -- host: this joiner is about to get their things
 PJ.W.pick = function(id)
     if PJ.W.live[id] then return end
@@ -11291,7 +11309,17 @@ PJ.load = function(p, id, itemsOnly)
         if v then pcall(function() PJ.statOwner(p, sdef[1])[sdef[2]] = v end) end
     end
     local h = tonumber(m.MedicalComponent_Health)
-    if h and h > 0 and not itemsOnly then pcall(function() p:SendHealthToClient(h) end) end
+    if h and h > 0 and not itemsOnly then
+        pcall(function() p:SendHealthToClient(h) end)
+        -- their game may still be putting up its HUD, which starts at 100: they saw
+        -- full health with 30 left
+        for _, t in ipairs({ 3000, 8000, 15000 }) do
+            gameDelay(t, function()
+                local now = dnValid(p) and dnHealth(p)
+                if now and now > 0 and dnState(p) == "up" then pcall(function() p:SendHealthToClient(now) end) end
+            end)
+        end
+    end
     log(("PJ: load into %s: items %d -> %d right after (save says %s) %s"):format(id, before, (PJ.itemCount(p)), tostring(m.items), why or ""))
     return ok, why
 end
@@ -11455,6 +11483,8 @@ PJ.hostTick = function()
                     st.loadAt = nil
                     local extra = PJ.extras(PJ.contents(p), PJ.base[addr] or {})
                     local ok, why = PJ.load(p, id, st.itemsOnly)
+                    PJ.loaded = PJ.loaded or {}
+                    PJ.loaded[p:GetAddress()] = { t = os.clock(), hp = dnHealth(p) }
                     if #extra > 0 then
                         -- picked up before the save loaded: add it back on top
                         gameDelay(1500, function()
@@ -11585,6 +11615,17 @@ DN.menuMouse = function(pc)
     local me = safe(function() return pc.Pawn end, nil)
     local hud = safe(function() return pc:GetHUD() end, nil)
     local function up(w) return dnValid(w) and safe(function() return w:IsInViewport() and w:IsVisible() end, false) end
+    -- in the main menu: none of its buttons worked any more
+    if PJ.W.menu then
+        for _, x in ipairs(safe(function() return FindAllOf("MenuWidget_C") end, nil) or {}) do
+            if up(x) then
+                local ok = pcall(function() StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_UIOnlyEx(pc, x, 0, false) end)
+                pc.bShowMouseCursor = true
+                log("RS: a joiner's new body took the mouse from the host's main menu, gave it back -> " .. tostring(ok))
+                return
+            end
+        end
+    end
     local w, name = dnValid(hud) and zaHas(hud, "PauseMenu") and safe(function() return hud.PauseMenu end, nil) or nil, "pause menu"
     if not up(w) then
         w = nil
@@ -11612,7 +11653,7 @@ DN.keepTick = function()
     local pc = dnLocalPC()
     local me = pc and safe(function() return pc.Pawn end, nil)
     if pc and (not dnValid(me) or safe(function() return me["PlayerDead?"] end, false) == true) then pcall(DN.deathMouse, pc) end
-    if not dnCoop() then return end
+    if not dnCoop() or PJ.W.menu then return end
     if pc and (not dnValid(me) or safe(function() return me["PlayerDead?"] end, false) == true) then
         DN.keepN = (DN.keepN or 0) + 1
         DN.keepJoiners(DN.keepN % 60 == 1)   -- places 4 times a second, saves every 15 s
@@ -15097,6 +15138,26 @@ do
             end
             -- no new bodies while there's no ground (some maps have none of what
             -- PJ.W.key looks for: not for ever)
+            -- A joiner who came back in while the host was in the main menu has none of
+            -- the next world: black screen for good, or their game crashed when it came
+            -- in. The moment the menu goes away, have them leave and join again.
+            if A.menuTold and not PJ.W.menu then
+                A.menuTold = nil
+                for _, c in ipairs(listControllers()) do
+                    if not safe(function() return c:IsLocalController() end, true) then
+                        alog("leaving the main menu, had a joiner join again -> " .. tostring(pcall(function() c:ClientMessage("ready", FName(BD.NT.WORLD), 0.0) end)))
+                    end
+                end
+            end
+            if A.gmAt == "out" and PJ.W.menu then
+                if os.clock() - (A.menuTold or -99) > 8 then
+                    A.menuTold = os.clock()
+                    for _, c in ipairs(listControllers()) do
+                        if not safe(function() return c:IsLocalController() end, true) then pcall(function() c:ClientMessage("menu", FName(BD.NT.WORLD), 0.0) end) end
+                    end
+                end
+                return
+            end
             if A.gmAt == "out" and os.clock() - A.outAt < 40 then return end
             -- nobody falls this fast for 3 s: the ground under them wasn't there yet
             A.fall = A.fall or {}
@@ -15110,6 +15171,24 @@ do
                     A.fall[k] = n
                     local hl, rot = A.hostSpot()
                     if n >= 3 and n % 3 == 0 and hl then
+                        -- the fall isn't their fault: no damage from landing (they came
+                        -- back with 30 of 100). What their own save says still counts.
+                        local hp, at = dnHealth(fp), os.clock()
+                        pcall(function() fp.CharacterMovement:StopMovementImmediately() end)
+                        pcall(function() fp.bCanBeDamaged = false end)
+                        for _, t in ipairs({ 500, 1500, 3000, 5000 }) do
+                            gameDelay(t, function()
+                                if not dnValid(fp) then return end
+                                if t == 5000 then pcall(function() fp.bCanBeDamaged = true end) end
+                                local now = dnHealth(fp)
+                                local ld = (PJ.loaded or {})[fp:GetAddress()]
+                                if ld and ld.t > at then hp, at = ld.hp or hp, ld.t end
+                                if hp and now and now < hp and now > 0 and dnState(fp) == "up" then
+                                    dnSetHealth(fp, hp)
+                                    alog(("the landing took %.0f health, gave it back"):format(hp - now))
+                                end
+                            end)
+                        end
                         alog(("a joiner was falling through the world (z %.0f) - put next to the host -> %s"):format(z, tostring((A.putByHost(fp, hl, rot)))))
                     end
                 end
@@ -15362,6 +15441,9 @@ do
                and (ROLE[safe(function() return p.Role end, -1)] or "") == "AutonomousProxy" then
                 A.step, A.t = "joined", 0; return
             end
+            pcall(BD.NT.hook)
+            if CS.menuWait() then A.t, A.wait = 1, true end
+            if A.wait and CS.worldAt then A.t, A.wait, CS.worldAt = 0, nil, nil end
             if A.t % 45 == 0 then
                 local addr = A.joinAddr or "127.0.0.1"
                 if not addr:find(":") then addr = addr .. ":7777" end
@@ -15572,6 +15654,11 @@ do
             end
             local moved = wk and A.home and wk ~= A.home
             if A.t <= 3 then A.home = nil elseif not A.home and wk and wk ~= "gone" then A.home = wk end
+            -- We're in, but the host is in the main menu: there is no world to see.
+            -- Go in again when the host has one.
+            if CS.menuWait() and not A.home then A.wait = true end
+            if A.wait and CS.worldAt then moved = true end
+            if moved then CS.worldAt, A.wait = nil, nil end
             if A.off >= 5 or moved then
                 A.off, A.lost, A.home = 0, 0, nil
                 alog(moved and "the host loaded another world - rejoining" or "lost the host - rejoining")
@@ -15938,7 +16025,7 @@ do
         -- nothing from an earlier game in this session: the old world's name made a
         -- joiner who came back after quitting think the host had loaded another one,
         -- and travelling again in the middle of joining crashed the game
-        A.home, A.off, A.lost, A.dark, A.rejoin, A.offMap = nil, nil, nil, nil, nil, nil
+        A.home, A.off, A.lost, A.dark, A.rejoin, A.offMap, A.wait = nil, nil, nil, nil, nil, nil, nil
         if role == "host" then
             A.useSteam = (A.cfg.connection or "ip"):lower() == "steam"
             if A.useSteam and not A.steamUp() then
