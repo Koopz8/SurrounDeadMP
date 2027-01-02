@@ -2187,3 +2187,7 @@ inp.ps1: `click` ignores its position, use `move:x,y;click`.
   60 ms in 31 s without/with base: 29/21 (worst 263/244 ms), 0.1.30 30/13 (worst
   196/170 ms). Host 5/3 against 9/4. RoMMO tests were loading the CPU, so small
   differences mean nothing.
+
+- Released 0.1.31-beta (b2b3086) on 2027-01-01 8:36 PM Pacific: Nexus main file, scan safe,
+  0.1.30 archived; Discord #surroundead-releases with the @SurrounDead ping. Waiting to hear:
+  Mike (fps dip), Shari (muzzle blocked; ask for UE4SS.log, look for "is blocked by").
