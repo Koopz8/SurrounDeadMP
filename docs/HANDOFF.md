@@ -2183,3 +2183,7 @@ inp.ps1: `click` ignores its position, use `move:x,y;click`.
   is drawn again (not checked if single player does that too).
 - The well test drank before the joiner's save was loaded, which puts the saved
   thirst back; it now waits for the load.
+- Final code cfce2e0: suite 15 of 15 (2027-01-01 19:08). Frame check, joiner, over
+  60 ms in 31 s without/with base: 29/21 (worst 263/244 ms), 0.1.30 30/13 (worst
+  196/170 ms). Host 5/3 against 9/4. RoMMO tests were loading the CPU, so small
+  differences mean nothing.
